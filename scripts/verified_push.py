@@ -19,9 +19,9 @@ class Stop(Exception):
     """An actionable refusal without echoing private remote URLs or Git output."""
 
 
-def user_file(filename):
+def user_file(filename, *, directory="product-doctor"):
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
-    path = home / "product-doctor" / filename
+    path = home / directory / filename
     if (not home.is_absolute() or path.is_symlink() or path.parent.is_symlink()
             or getattr(path.parent, "is_junction", lambda: False)()
             or (path.exists() and not path.is_file())):
@@ -206,6 +206,18 @@ def deliver(root, remote, action, repo, branch, commit):
     return receipt
 
 
+def show_progress(root):
+    try:
+        if __package__:
+            from . import progress
+        else:
+            import progress
+    except ImportError:
+        print("未加载本机进度检查，请核对安装和 SQLite 支持。GitHub 回执不受影响。", file=sys.stderr)
+        return
+    progress.after_delivery(root)
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -239,6 +251,8 @@ def main():
             action = next(k for k in ("push", "merge", "verify") if getattr(args, k) is not None)
             root = Path(getattr(args, action)).resolve()
             print(deliver(root, args.remote, action, *args.expected))
+            if action == "verify":
+                show_progress(root)
         return 0
     except Stop as exc:
         print(exc, file=sys.stderr)

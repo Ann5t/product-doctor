@@ -1,7 +1,7 @@
 interface:
   display_name: "Product Doctor"
-  short_description: "查找现成方案，实测交付结果，按独立授权推送源码或发布 GitHub 版本"
-  default_prompt: "用 $product-doctor 核对约定、已有方案和旧错，优先解决最影响验收的问题，做完约定范围并说明验证结果和缺口。"
+  short_description: "接续开发，按用户目标验收，检查剩余工作和何时交付，按授权同步 GitHub"
+  default_prompt: "用 $product-doctor 查已有方案与旧错，接续开发时读回本机进度，按原约定验收和交付。"
 
 policy:
   allow_implicit_invocation: true

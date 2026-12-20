@@ -324,6 +324,8 @@ def main():
                 parser.error("请指定 --expected REPO SHA TAG、--title、--notes 和 --asset")
             print(release(action, getattr(args, action).resolve(), args.remote, args.expected,
                           args.title, args.notes, args.asset, args.reviewed, args.resume))
+            if action == "verify":
+                vcs.show_progress(args.verify.resolve())
         return 0
     except Stop as exc:
         print(exc, file=sys.stderr)

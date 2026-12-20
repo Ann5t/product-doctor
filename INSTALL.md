@@ -4,6 +4,8 @@
 
 推送前的[文字检查](references/github-writing.md)由使用本技能的 Codex 会话执行。手动运行 `git push` 不会触发检查。安装不会授予 GitHub 写入权限。
 
+连续开发的[进度检查](references/progress.md)使用 Python 3 标准库和 SQLite。进度只保存在当前用户的 `$CODEX_HOME/product-doctor-state/`，与授权文件分开。更新不会导入旧会话，第一次接续旧项目时从原约定和现有交接核对。未安装 Python 时只能手动核对。
+
 ## 1. 安装一次
 
 先查 `~/.agents/skills/product-doctor` 与 `$CODEX_HOME/skills/product-doctor`。未设置 `CODEX_HOME` 时使用 `~/.codex`。已有一份就沿用其目录。若有多个副本，先确定使用哪份，保留用户修改。

@@ -112,7 +112,7 @@ class SetupTest(unittest.TestCase):
         self.enable("--apply", expected=2)
         self.assertFalse(self.rule.exists())
         (self.codex / "skills").rename(self.codex / "inactive")
-        for name in ("development.md", "review.md", "lessons.md", "corrections.md",
+        for name in ("development.md", "progress.md", "review.md", "lessons.md", "corrections.md",
                      "verified-push.md", "github-writing.md"):
             with self.subTest(name=name):
                 ref = self.skills / NAME / "references" / name
@@ -159,6 +159,7 @@ class SetupTest(unittest.TestCase):
                     self.assertEqual(metadata["skills"], "./skills/")
                 self.assertIsNone(z.testzip())
                 self.assertIn(prefix + "references/github-build-or-reuse/LICENSE", z.namelist())
+                self.assertIn(prefix + "scripts/progress.py", z.namelist())
                 self.assertIn(prefix + "scripts/verified_push.py", z.namelist())
                 self.assertIn(prefix + "references/verified-push.md", z.namelist())
                 self.assertIn(prefix + "references/github-writing.md", z.namelist())

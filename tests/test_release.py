@@ -1,6 +1,8 @@
 """All side effects are confined to a temporary checkout and a simulated GitHub repository."""
 from copy import deepcopy
 import hashlib
+import io
+from contextlib import redirect_stdout, redirect_stderr
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from scripts import progress
 from package_skill import build
 from scripts import verified_release as vr
 
@@ -169,6 +172,22 @@ class ReleaseTest(unittest.TestCase):
         self.hub.tag = "3" * 40
         with self.assertRaises(vr.Stop):
             self.run_step("verify")
+
+    def test_release_receipt_is_not_completion(self):
+        self.run_step()
+        args = ["verified_release.py", "--verify", str(self.root), "--expected", *self.expected,
+                "--title", "Player", "--notes", str(self.notes)]
+        for asset in self.files:
+            args.extend(["--asset", str(asset)])
+        with patch.dict(os.environ, CODEX_HOME=str(self.root.parent/"home")), patch.object(sys,"argv",args):
+            progress.ledger(self.root, "iteration", 0, dict(goal="目标", source="任务",
+                            items={"next":{"kind":"must","accept":"私人内容"}}))
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(vr.main(), 0)
+            self.assertIn(self.sha, out.getvalue())
+            self.assertIn("待验 1", err.getvalue())
+            self.assertNotIn("私人", out.getvalue()+err.getvalue())
+            self.assertEqual(progress.ledger(self.root, "iteration")["action"], "work")
 
     def test_stable_requires_its_own_setting_and_tag(self):
         self.expected[2] = "v1.2.3"

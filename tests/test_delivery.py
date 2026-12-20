@@ -1,4 +1,6 @@
 """Run the packaged CLI and exercise both Git refs against an offline bare remote."""
+import io
+from contextlib import redirect_stdout, redirect_stderr
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from scripts import progress
 from package_skill import build
 from scripts import verified_push as delivery
 
@@ -192,6 +195,21 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "private")
         self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
         self.assertNotIn("private", self.real_git(self.remote, "ls-tree", "--name-only", "main"))
+
+    def test_verify_reports_pending_without_marking_complete(self):
+        self.deliver("push")
+        self.deliver("merge")
+        args = ["verified_push.py", "--verify", str(self.root), "--expected",
+                self.name, self.branch, self.tip]
+        with patch.dict(os.environ, CODEX_HOME=str(self.file.parents[1])), patch.object(sys,"argv",args):
+            progress.ledger(self.root, "milestone", 0, dict(goal="私人目标", source="用户",
+                            items={"check":{"kind":"core","accept":"私人验收内容"}}))
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(delivery.main(), 0)
+            self.assertIn(self.tip, out.getvalue())
+            self.assertIn("待验 1", err.getvalue())
+            self.assertNotIn("私人", out.getvalue()+err.getvalue())
+            self.assertEqual(progress.ledger(self.root, "milestone")["rev"], 1)
 
     def test_mismatched_remote_or_changed_target(self):
         fetch, push = self.urls

@@ -6,9 +6,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parent
 NAME = "product-doctor"
-VERSION = "0.9.0-preview.1"
+VERSION = "0.10.0-preview.1"
 FILES = (
     "SKILL.md", "INSTALL.md", "agents/openai.yaml", "scripts/enable.py",
+    "scripts/progress.py", "references/progress.md",
     "scripts/sync_lessons.py", "references/corrections.md", "references/lessons.md",
     "scripts/verified_push.py", "references/verified-push.md",
     "scripts/verified_release.py", "references/verified-release.md",
