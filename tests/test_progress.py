@@ -1,4 +1,4 @@
-"""Exercise the installed CLI with real process boundaries and disposable workspaces."""
+"""Keep process, persistence and input checks here. proofs/check.py covers decision tables."""
 import json
 import os
 from pathlib import Path
@@ -71,16 +71,13 @@ class ProgressTest(unittest.TestCase):
                  "watch":item("真机表盘显示"),"edit":item("重开能输入","core")}
         self.assertEqual(self.start(items)["next"],"edit")
         self.act(trial("charts"),False)
-        self.act(audit(*items),False)
         self.act(trial("edit"))
         self.assertEqual(self.call("abc")["action"],"inspect")
-        self.act(trial("edit"),False)
         self.act(result("edit",evidence=""),False)
         self.assertEqual(self.act(result("edit"))["next"],"charts")
         self.act(result("watch","block","检查无手表连接",resume="接入手表"))
         self.act(trial("charts"))
         self.assertEqual(self.act(result("charts",evidence="打开导出文件，图例正确"))["action"],"review")
-        self.act(trial("theme"),False)
         self.act(audit("edit","charts"),False)
         stopped = self.act(audit("charts","watch","edit"))
         self.assertEqual(stopped["action"],"blocked")
@@ -95,7 +92,6 @@ class ProgressTest(unittest.TestCase):
     def test_repeat_and_scale(self):
         self.start({"edit":item("草稿无丢失")})
         self.act(trial("edit",no="交付该能力"),False)
-        self.act(trial("edit",build="b",full=True),False)
         self.act(trial("edit",build="b"))
         self.assertEqual(self.act(result("edit","stalled","没有区分两种情况"))["action"],"change")
         self.act(trial("edit"," 实际重开 ",build="b"),False)
@@ -155,8 +151,7 @@ class ProgressTest(unittest.TestCase):
         self.start({"import":item("导入记录")})
         self.act(trial("import","检查重复导入"))
         self.assertEqual(self.act({"op":"pause","evidence":"要求存下停点"})["action"],"pause")
-        for e in (trial("import"), result("import"), audit("import")):
-            self.act(e,False)
+        self.act(result("import"), False)  # Even an outstanding command cannot advance while paused.
         self.assertEqual(self.call("abc")["action"],"pause")
         self.assertEqual(self.act({"op":"resume","evidence":"明确继续"})["action"],"inspect")
         self.assertEqual(self.call("abc")["attempt"]["method"],"检查重复导入")
@@ -185,8 +180,7 @@ class ProgressTest(unittest.TestCase):
 
     def test_malformed_input_cannot_skip_a_stage(self):
         self.start({"one":item("打开")})
-        for invalid in ({"op":"pass","id":"one","evidence":"提交成功"},
-                        {"op":"try","id":"one"},dict(trial("one"),full="false"),
+        for invalid in ({"op":"try","id":"one"},dict(trial("one"),full="false"),
                         {"op":"block","id":"one","evidence":" ","resume":"明天"},
                         {"op":"withdraw","id":"one","evidence":""},
                         {"op":"try","id":"one","unexpected":True},
@@ -265,13 +259,5 @@ class ProgressTest(unittest.TestCase):
         self.assertIn("search",row["remaining"])
         self.act(trial("export"))
         self.assertEqual(self.act(result("export"))["action"],"change")
-        self.act(audit("search","export"),False)
         self.act(trial("search","从回收站记录构造反例"))
         self.assertEqual(self.act(result("search", evidence="已屏蔽删除项"))["action"],"review")
-
-    def test_no_progress_cannot_hide_a_risk(self):
-        self.start({"privacy":item("数据边界","risk"),"spark":item("绘图")})
-        self.act(trial("privacy"))
-        row = self.act(result("privacy","stalled","缺区分样本"))
-        self.assertEqual((row["action"],row["next"]),("change","privacy"))
-        self.act(trial("spark"),False)

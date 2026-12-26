@@ -14,7 +14,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from package_skill import NAME, build
-from scripts import progress as p
+from scripts import acceptance, progress as p
 
 
 def plan(brief, **items):
@@ -233,6 +233,7 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(self.send(s)["next"], "read")
         r = self.send(trial("read", "直接重启"), event("read", "stalled", "没读到损坏页"))
         self.assertEqual((r["action"], r["next"]), ("change", "read"))
+        self.reject(trial("badge"))
         self.reject(trial("badge", instead="更快"))
         self.assertEqual(
             self.send(event("read", "block", "原设备未接入", resume="接入"))["next"], "badge"
@@ -271,7 +272,19 @@ class AcceptanceTest(unittest.TestCase):
             event("param"),
         )
         self.assertEqual(p.ledger(self.root, "work")["items"]["phone"]["resume"], "连接后实测")
+        # Correct rule, incorrect argument. Neither a write nor a later read may claim delivery.
+        choose = acceptance.policy.choose
+
+        def wrong_input(**facts):
+            return choose(**dict(facts, unfinished=False))
+
+        with patch.object(acceptance.policy, "choose", wrong_input):
+            self.reject(finish("param", "phone"))
         self.assertEqual(self.send(finish("param", "phone"))["action"], "blocked")
+        with patch.object(acceptance.policy, "choose", wrong_input):
+            with self.assertRaises(p.Stop):
+                p.ledger(self.root, "work")
+            self.assertEqual(len(p.ledger(self.root, "work", history=True)), self.rev)
         out = io.StringIO()
         with contextlib.redirect_stderr(out):
             p.after_delivery(self.root)

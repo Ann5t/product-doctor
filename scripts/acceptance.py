@@ -4,8 +4,10 @@ import re
 import unicodedata
 
 if __package__:
+    from . import policy
     from . import verified_push as vcs
 else:
+    import policy
     import verified_push as vcs
 
 ORDER = ("risk", "core", "must", "idea")
@@ -140,7 +142,9 @@ def candidates(state):
         and all(items[d].get("state") == "pass" for d in items[k].get("needs", []))
     ]
     urgent = protected(items, first)
-    ready.sort(key=lambda k: k not in urgent and items[k].get("state") == "stalled")
+    ready.sort(
+        key=lambda k: policy.defer(stalled=items[k].get("state") == "stalled", urgent=k in urgent)
+    )
     return remaining, ready, urgent
 
 
@@ -149,16 +153,16 @@ def decision(state):
     remaining, ready, _ = candidates(state)
     attempt = state.get("attempt")
     selected = attempt["id"] if attempt else next(iter(ready), None)
-    if state.get("paused"):
-        action, selected = "pause", None
-    elif attempt:
-        action = "inspect"
-    elif selected:
-        action = "change" if items[selected].get("state") == "stalled" else "work"
-    elif not state.get("review"):
-        action = "review"
-    else:
-        action = "blocked" if remaining else "deliver"
+    action = policy.choose(
+        paused=bool(state.get("paused")),
+        pending=bool(attempt),
+        ready=bool(ready),
+        stalled=bool(selected and items[selected].get("state") == "stalled"),
+        reviewed=bool(state.get("review")),
+        unfinished=bool(remaining),
+    )
+    if action == "pause":
+        selected = None
     reason = {
         "pause": "本次已暂停，不开始新操作",
         "inspect": "已有尝试，先查实际结果，不能直接重做",
@@ -304,7 +308,9 @@ def begin(state, e, pick, historical):
     if not historical and key != pick["next"]:
         _, ready, urgent = candidates(state)
         require(
-            key in ready and pick["next"] not in urgent and "instead" in e,
+            policy.can_switch(
+                ready=key in ready, urgent=pick["next"] in urgent, explained="instead" in e
+            ),
             "请先处理优先或前置事项。改做独立事项时用 instead 说明取舍",
         )
         words(e["instead"])
@@ -317,18 +323,20 @@ def begin(state, e, pick, historical):
     require(type(full) is bool, "full 只能是布尔值")
     build = version(e)
     if not historical:
-        binding = versioned(state["items"])
-        if key in binding:
-            require(build, "交付物和对应的验收项需用 build 标明实际版本")
+        required = key in versioned(state["items"])
+        require(not required or build, "交付物和对应的验收项需用 build 标明实际版本")
         for parent in item.get("needs", []):
-            expected = state["items"][parent].get("build")
-            require(expected or key not in binding, "前置项缺少版本，请重开 " + parent + " 实测")
+            row = state["items"][parent]
             require(
-                not expected or build == expected,
-                "版本与前置验收 " + parent + " 不符。用同版复验，独立顺序用 after",
+                compatible(row, build, required),
+                "前置项 " + parent + " 尚未按同一版本验收，请重开复验。独立顺序用 after",
             )
-        if full:
-            require(build and item.get("sample") == build, "先用同版代表样本验证，再扩大投入")
+        require(
+            policy.scale(
+                full=full, versioned=bool(build), sample_matches=item.get("sample") == build
+            ),
+            "先用同版代表样本验证，再扩大投入",
+        )
     method = signature(e["method"], legacy=historical)
     if not historical and item.get("state") == "stalled":
         for previous, target, large in item.get("tried", []):
@@ -361,26 +369,114 @@ def version(e):
     return None
 
 
+def compatible(parent, build, required):
+    expected = parent.get("build")
+    return policy.compatible(
+        passed=parent.get("state") == "pass",
+        versioned=bool(expected),
+        same=expected == build,
+        required=required,
+    )
+
+
 def incompatible(items, row, build):
-    # A pre-upgrade result or interrupted attempt did not have the current version check.
-    for key in row.get("needs", []):
-        parent = items[key]
-        if parent.get("state") != "pass" or parent.get("build", build) != build:
-            return True
-    return False
+    # Legacy tasks did not require build labels. Respect those that were recorded.
+    return any(not compatible(items[key], build, False) for key in row.get("needs", []))
+
+
+def apply_checked(state, event):
+    """Check the concrete write before it can enter the ledger. Old entries remain readable."""
+    before = {
+        key: (row["accept"], row.get("resume") if row.get("state") == "block" else None)
+        for key, row in state["items"].items()
+        if row["kind"] != "idea"
+    }
+    reviewed = state.get("review")
+    update(state, event)
+    op = event["op"]
+    rows = state["items"]
+    if op == "add" and event["origin"] != "idea":
+        before[event["id"]] = event["item"]["accept"], None
+    if op == "adopt":
+        before.update({key: (v, None) for key, v in event["brief"].items() if key not in before})
+    for key, (accept, resume) in before.items():
+        row = rows.get(key)
+        require(
+            row and row["kind"] != "idea" and row["accept"] == accept,
+            f"承诺 {key} 被改写或丢失，本次操作未保存",
+        )
+        if not resume or (key == event.get("id") and op in ("block", "reopen", "withdraw")):
+            continue
+        if row.get("auto") and row.get("state") == "withdraw":
+            continue  # A private defect follows its withdrawn parent.
+        require(
+            row.get("state") == "block" and row.get("resume") == resume,
+            f"操作意外清除了 {key} 的外部阻碍，本次操作未保存",
+        )
+
+    if "brief" not in state:
+        return  # A pre-upgrade pause or resume.
+    retain = op in ("pause", "resume") or (op == "add" and event["origin"] == "idea")
+    expected = event["evidence"] if op == "finish" else reviewed if retain else None
+    require(state.get("review") == expected, "复核结果与本次操作不符，本次操作未保存")
+
+
+def check_view(state, result):
+    """Validate the public answer against raw commitments, including read-only recovery."""
+    rows = state["items"]
+    for key, accept in state.get("brief", {}).items():
+        row = rows.get(key)
+        require(
+            row and row["kind"] != "idea" and row["accept"] == accept,
+            f"进度与原承诺 {key} 不符，请核对历史记录",
+        )
+    outstanding = set()
+    for key, row in rows.items():
+        if row["kind"] == "idea" or row.get("state") == "withdraw":
+            continue
+        if row.get("state") != "pass":
+            outstanding.add(key)
+            continue
+        if "brief" not in state:
+            continue  # Old records undergo the version check when adopted.
+        require(
+            not incompatible(rows, row, row.get("build")),
+            f"{key} 的前置验收已失效，请核对该项的版本和历史记录",
+        )
+        require(
+            row.get("output") != "file" or (row.get("build") and row.get("files")),
+            f"{key} 缺少交付文件或版本，请核对历史记录",
+        )
+
+    require(set(result["remaining"]) == outstanding, "待办与原承诺不符，请核对历史记录")
+    action = result["action"]
+    require((action == "pause") == bool(state.get("paused")), "暂停状态不符，请核对历史记录")
+    if action != "pause":
+        require((action == "inspect") == bool(state.get("attempt")), "待确认的操作与进度不符")
+    closed = bool(state.get("review")) and not (
+        outstanding or state.get("attempt") or state.get("paused")
+    )
+    require(
+        result["complete"] == (action == "deliver") == closed,
+        "收尾结论与实际进度不符，已阻止本次操作。请用 --history 核对原记录",
+    )
 
 
 def update(state, e, *, historical=False):
     require(isinstance(e, dict) and isinstance(e.get("op"), str), "缺少 op 操作")
     op, items = e["op"], state["items"]
+    pick = decision(state)
+    # v0.10 could start lower-priority work or finish without a separate review.
+    if not historical or state.get("paused") or op not in ("try", "finish"):
+        require(
+            policy.permits(pick["action"], op),
+            f"当前阶段 {pick['action']} 不允许此操作。{pick['reason']}",
+        )
     if op in ("pause", "resume"):
         fields(e, "op evidence")
         words(e["evidence"])
-        require(bool(state.get("paused")) == (op == "resume"), "核对暂停状态")
         state["paused"] = e["evidence"] if op == "pause" else ""
         return
-    require(not state.get("paused"), "已暂停，按用户要求恢复后再继续")
-    pick = decision(state)
     attempt = state.get("attempt")
     if op == "adopt":
         fields(e, "op brief", "affects reason")
@@ -426,7 +522,6 @@ def update(state, e, *, historical=False):
     require(historical or "brief" in state, "旧进度只供回读，先用 adopt 复核原约定再接续")
     if op == "finish":
         fields(e, "op checked evidence", "files")
-        require(historical or pick["action"] == "review", "还不能收尾，请查看当前决定")
         checked = e["checked"]
         require(
             historical
@@ -455,13 +550,9 @@ def update(state, e, *, historical=False):
         state["review"] = e["evidence"]
         return
     if op == "try":
-        require(
-            historical or pick["action"] in ("work", "change"), "没有可开始的工作，先查看当前决定"
-        )
         begin(state, e, pick, historical)
         return
     if op == "add":
-        require(not attempt, "先记录已开始的尝试结果，避免重复执行")
         add(state, e, historical)
         if e["origin"] == "idea":
             return
@@ -474,11 +565,10 @@ def update(state, e, *, historical=False):
         proof = e["evidence"]
         words(proof)
         if op == "first":
-            require(not attempt and key in pick["remaining"], "先核对当前尝试和变更范围")
+            require(key in pick["remaining"], "先核对变更范围")
             state["first"] = key
         elif op in ("reopen", "withdraw"):
             if op == "reopen":
-                require(not attempt, "先核对当前尝试结果")
                 require(
                     row.get("state") in ("pass", "block", "withdraw"), "仅重开已验、受阻或撤回事项"
                 )
@@ -492,9 +582,7 @@ def update(state, e, *, historical=False):
         elif op == "detach":
             parent = token(e["parent"])
             require(
-                not attempt
-                and parent in row.get("needs", [])
-                and items[parent].get("state") == "withdraw",
+                parent in row.get("needs", []) and items[parent].get("state") == "withdraw",
                 "只能移除已经撤回的前置关系",
             )
             row["needs"].remove(parent)
@@ -509,7 +597,6 @@ def update(state, e, *, historical=False):
             row.pop("sample", None)
             row.update(state=op, evidence=proof, resume=e["resume"])
         else:
-            require(op in ("pass", "sample", "progress", "stalled"), "未知操作")
             require(attempt and attempt["id"] == key, "缺少对应的尝试，先查当前进度")
             require(
                 historical or op == "stalled" or signature(proof) not in row.get("observed", []),

@@ -13,11 +13,11 @@ from pathlib import Path
 if __package__:
     from . import lessons
     from . import verified_push as vcs
-    from .acceptance import Stop, decision, require, start, token, update
+    from .acceptance import Stop, apply_checked, check_view, decision, require, start, token, update
 else:
     import lessons
     import verified_push as vcs
-    from acceptance import Stop, decision, require, start, token, update
+    from acceptance import Stop, apply_checked, check_view, decision, require, start, token, update
 
 
 def suggestion(state, key, method=""):
@@ -89,6 +89,7 @@ def summary(name, rev, state, detail=False):
         for k in ("attempt", "review", "paused", "first"):
             if state.get(k):
                 view[k] = state[k]
+    check_view(state, view)
     return view
 
 
@@ -164,6 +165,7 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
     if job is not None:
         token(job)
     write = rev is not None
+    require(not (write and history), "历史记录只供回读")
     # Authorization files may deliberately be readable but not writable.
     path = vcs.user_file("progress.sqlite3", directory="product-doctor-state")
     if write:
@@ -236,7 +238,7 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                     event = dict(event, lesson=rule)
             data = json.dumps(event, ensure_ascii=False)
             if current:
-                update(state, event)
+                apply_checked(state, event)
             else:
                 state = start(event)
             # Keep every original revision intact when adopting a unique path-based job.

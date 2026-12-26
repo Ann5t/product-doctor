@@ -4,18 +4,21 @@ import sys
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from proofs.check import require_current
 from scripts.manifest import FILES
 
 ROOT = Path(__file__).resolve().parent
 NAME = "product-doctor"
-VERSION = "0.11.0-preview.1"
+VERSION = "0.12.0-preview.1"
 
 
 def build(dest, plugin=False):
     dest.mkdir(parents=True, exist_ok=True)
     out = dest / (NAME + ("-plugin" if plugin else "") + ".zip")
     prefix = ("skills/" if plugin else "") + NAME + "/"
-    files = {prefix + path: (ROOT / path).read_bytes() for path in FILES}
+    payload = {path: (ROOT / path).read_bytes() for path in FILES}
+    require_current(payload)
+    files = {prefix + path: data for path, data in payload.items()}
     if plugin:
         metadata = dict(name=NAME, version=VERSION, skills="./skills/",
                         description="Plan, build and verify software around real user tasks.")
@@ -33,5 +36,8 @@ def build(dest, plugin=False):
 
 if __name__ == "__main__":
     folder = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("dist")
-    for is_plugin in (False, True):
-        print(build(folder, is_plugin))
+    try:
+        for is_plugin in (False, True):
+            print(build(folder, is_plugin))
+    except ValueError as exc:
+        sys.exit(str(exc))
