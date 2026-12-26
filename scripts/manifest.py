@@ -8,6 +8,7 @@ FILES = (
     "scripts/progress.py",
     "scripts/acceptance.py",
     "scripts/policy.py",
+    "scripts/requirements.py",
     "scripts/lessons.py",
     "scripts/manifest.py",
     "references/progress.md",

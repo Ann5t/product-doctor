@@ -2,6 +2,12 @@
 
 以下按源码版本记录。已发布的安装包见 [Releases](https://github.com/Ann5t/product-doctor/releases)。
 
+## 0.13.0-preview.1 · 2026-12-26
+
+- 连续开发收尾时，逐段核对原始要求。缺少验收依据或实际版本不符时，保留上次有效进度。
+- 能读旧记录。直接调用脚本时，用 `request` 或 `--request` 提供原文，`finish` 改用 `audit`。见[接续与验收](references/progress.md)。
+- 打包前，程序与 Lean 分别判断同一批进度、操作和收尾记录。结果不符时报告具体输入。见[验证范围](proofs/README.md)。
+
 ## 0.12.0-preview.1 · 2026-12-26
 
 - 读写进度时核对原承诺与收尾结论。保存前检查受阻项和版本，遇到冲突保留上次有效记录。

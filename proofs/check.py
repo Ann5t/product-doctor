@@ -42,10 +42,13 @@ RULES = {
 THEOREMS = ("noEarlyDelivery", "noWorkWhilePaused", "sameVersionRequired")
 INPUTS = (
     "scripts/policy.py",
+    "scripts/requirements.py",
     "scripts/acceptance.py",
     "scripts/progress.py",
     "proofs/check.py",
     "proofs/Policy.lean",
+    "proofs/Records.lean",
+    "proofs/records.py",
 )
 RECORD = ROOT / "proofs/checked.sha256"
 
@@ -94,9 +97,15 @@ def check_projection(progress, answer, *, paused, pending, ready, stalled, revie
         raise ValueError(f"CLI reported {view['action']} for {state}, rule returned {answer}")
 
 
-def certificate(policy, progress):
+def certificate(acceptance, progress):
     """Materialize complete finite graphs, then prove agreement by cases inside Lean."""
-    source = (ROOT / "proofs/Policy.lean").read_text(encoding="utf-8")
+    from proofs.records import clauses
+
+    policy = acceptance.policy
+    source = "\n".join(
+        (ROOT / "proofs" / name).read_text(encoding="utf-8")
+        for name in ("Policy.lean", "Records.lean")
+    )
     lines = [source, "namespace Doctor", "set_option maxHeartbeats 2000000"]
     count = 0
     public = {k for k, v in vars(policy).items() if not k.startswith("_") and callable(v)}
@@ -132,8 +141,16 @@ def certificate(policy, progress):
                 f"#print axioms checked_{name}",
             ]
         )
+
+    totals = {}
+    for label, rows in clauses(acceptance, progress):
+        totals[label] = len(rows)
+        for i, clause in enumerate(rows):
+            name = f"checked_{label}_{i}"
+            lines.append(f"theorem {name} : {clause} = true := by rfl")
+            lines.append(f"#print axioms {name}")
     lines.append("end Doctor")
-    return "\n".join(lines) + "\n", count
+    return "\n".join(lines) + "\n", count, totals
 
 
 def main():
@@ -158,7 +175,7 @@ def main():
         ):
             sys.exit("unexpected decision module")
         try:
-            source, count = certificate(policy, progress)
+            source, count, totals = certificate(acceptance, progress)
         except (ValueError, acceptance.Stop) as exc:
             sys.exit(f"Decision wiring failed: {exc}")
     try:
@@ -174,15 +191,27 @@ def main():
         sys.exit(f"Lean did not run: {exc}")
     output = result.stdout + result.stderr
     expected = [*THEOREMS, *("checked_" + k for k in RULES)]
-    if result.returncode or any(
-        f"'Doctor.{name}' does not depend on any axioms" not in output for name in expected
-    ):
-        sys.exit("Verification failed\n" + output[:3000])
+    for label in ("view", "trial", "closing"):
+        if not totals.get(label):
+            sys.exit("Missing comparisons: " + label)
+        expected.extend(f"checked_{label}_{i}" for i in range(totals[label]))
+    confirmed = set(output.splitlines())
+    absent = [
+        name
+        for name in expected
+        if f"'Doctor.{name}' does not depend on any axioms" not in confirmed
+    ]
+    if result.returncode or absent:
+        details = [
+            line for line in output.splitlines() if "does not depend on any axioms" not in line
+        ]
+        sys.exit("Verification failed: " + ", ".join(absent[:5]) + "\n" + "\n".join(details)[:1500])
     if fingerprint() != before:
         sys.exit("Sources changed during verification. Re-run before packaging.")
     if args.record:
         RECORD.write_text(before + "\n", encoding="ascii")
     print(f"Lean verified {len(RULES)} rules on {count} inputs and {len(THEOREMS)} invariants.")
+    print("Record comparisons: " + ", ".join(f"{k}={v}" for k, v in totals.items()))
 
 
 if __name__ == "__main__":

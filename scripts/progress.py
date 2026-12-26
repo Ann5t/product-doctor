@@ -11,11 +11,12 @@ from contextlib import closing
 from pathlib import Path
 
 if __package__:
-    from . import lessons
+    from . import lessons, requirements
     from . import verified_push as vcs
     from .acceptance import Stop, apply_checked, check_view, decision, require, start, token, update
 else:
     import lessons
+    import requirements
     import verified_push as vcs
     from acceptance import Stop, apply_checked, check_view, decision, require, start, token, update
 
@@ -77,6 +78,10 @@ def summary(name, rev, state, detail=False):
             view["needs_build"] = versions
     if "brief" not in state:
         view["legacy"] = "旧版记录。继续同一委托前用 adopt 核对原约定"
+    if "anchors" in state:
+        view["request_parts"] = len(state["anchors"])
+    elif state.get("review"):
+        view["legacy_review"] = "旧版结论未逐段核对原文。接续时重读原始要求"
     if detail:
         view["brief"] = state.get("brief", {})
         view.update(
@@ -165,11 +170,11 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
     if job is not None:
         token(job)
     write = rev is not None
-    require(not (write and history), "历史记录只供回读")
+    require(not history or (job and not write), "历史记录只供指定任务回读")
     # Authorization files may deliberately be readable but not writable.
     path = vcs.user_file("progress.sqlite3", directory="product-doctor-state")
     if write:
-        event = receipts(event, paths)
+        event = receipts(requirements.capture(event, rev == 0), paths)
         require(job and rev >= 0, "写入需要任务名和当前修订号")
         require(root not in path.resolve().parents, "请用项目目录，进度文件不能落进项目")
         if rev:
@@ -187,28 +192,38 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 project TEXT, job TEXT, rev INTEGER, event TEXT NOT NULL,
                 PRIMARY KEY(project,job,rev)) WITHOUT ROWID""")
         origins, unique_job = stored_keys(db, keys, job)
+        if history:
+            # Recovery must remain usable even if this version cannot replay a saved decision.
+            require(origins, "没有该任务，请核对项目和名称")
+            rows = db.execute(
+                "SELECT rev,event FROM steps WHERE project=? AND job=? ORDER BY rev",
+                (origins[0], job),
+            )
+            return [
+                dict(rev=n, event=json.loads(data, object_pairs_hook=unique)) for n, data in rows
+            ]
         if write:
             db.execute("""CREATE TABLE IF NOT EXISTS workdirs (
                 project TEXT, job TEXT, last_dir TEXT, PRIMARY KEY (project,job)) WITHOUT ROWID""")
         locations = {}
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workdirs'").fetchone():
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workdirs'"
+        ).fetchone():
             for origin in origins:
                 for name, folder in db.execute(
                     "SELECT job,last_dir FROM workdirs WHERE project=?", (origin,)
                 ):
                     locations[origin, name] = folder
-        tasks, log = {}, []
+        tasks = {}
         sql = "SELECT job,rev,event FROM steps WHERE project=?" + (" AND job=?" if job else "")
         for origin in origins:
             args = [origin, job] if job else [origin]
             for name, number, data in db.execute(sql + " ORDER BY job,rev", args):
                 entry = json.loads(data, object_pairs_hook=unique)
-                if history:
-                    log.append(dict(rev=number, event=json.loads(data)))
                 previous, state = tasks.get((origin, name), (0, None))
                 require(number == previous + 1, "进度记录不连续，请先核实")
                 if previous:
-                    update(state, entry, historical="brief" not in state)
+                    update(state, entry, historical="brief" not in state, replay=True)
                 else:
                     state = start(entry, legacy="brief" not in entry)
                 tasks[origin, name] = number, state
@@ -252,7 +267,7 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
             current += 1
             db.execute("INSERT INTO steps VALUES (?,?,?,?)", (project, job, current, data))
         require(state is not None, "没有该任务，请核对项目和名称")
-        return log if history else view(project, job, current, state)
+        return view(project, job, current, state)
 
 
 def after_delivery(root):
@@ -275,6 +290,11 @@ def after_delivery(root):
         print("未能核对本地任务进度，请单独确认。GitHub 回执不受影响。", file=sys.stderr)
 
 
+def request_text(paths):
+    require(all(p.is_file() for p in paths), "--request 需要可读取的原始要求文件")
+    return "\n".join(p.read_text(encoding="utf-8-sig") for p in paths)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("root", type=Path, help="项目目录。省略任务名时只读列出本项目任务")
@@ -285,8 +305,31 @@ def main():
     mode.add_argument("--history", action="store_true", help="只读显示原约定及后续操作")
     parser.add_argument("--file", type=Path, action="append", help="实际交付文件，可重复指定")
     parser.add_argument("--brief", type=Path, help="独立整理的原始验收清单 JSON，仅与 --start 同用")
+    parser.add_argument(
+        "--request",
+        type=Path,
+        action="append",
+        help="UTF-8 原始要求，可按时间顺序重复。仅记录各段摘要",
+    )
+    mode.add_argument(
+        "--scan",
+        action="store_true",
+        help="只读原文并编号，不读取任何进度。来自 --request 或标准输入纯文本",
+    )
     args = parser.parse_args()
     try:
+        if args.scan:
+            require(
+                not (args.job or args.file or args.brief),
+                "--scan 只读原要求，不要指定任务或交付物",
+            )
+            raw = (
+                request_text(args.request)
+                if args.request
+                else sys.stdin.buffer.read().decode("utf-8-sig")
+            )
+            print(json.dumps(dict(enumerate(requirements.parts(raw), 1)), ensure_ascii=False))
+            return
         if args.history or args.start or args.at is not None:
             require(args.job, "此操作需要任务名")
         if args.at is not None:
@@ -295,7 +338,15 @@ def main():
         if args.start or rev is not None:
             if args.start:
                 rev = 0
-            event = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"), object_pairs_hook=unique)
+            event = json.loads(
+                sys.stdin.buffer.read().decode("utf-8-sig"), object_pairs_hook=unique
+            )
+        if args.request:
+            require(
+                isinstance(event, dict) and "request" not in event,
+                "请在一次写入中只提供一个原文来源",
+            )
+            event["request"] = request_text(args.request)
         if args.brief:
             require(
                 args.start and isinstance(event, dict) and "brief" not in event,

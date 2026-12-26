@@ -4,10 +4,11 @@ import re
 import unicodedata
 
 if __package__:
-    from . import policy
+    from . import policy, requirements
     from . import verified_push as vcs
 else:
     import policy
+    import requirements
     import verified_push as vcs
 
 ORDER = ("risk", "core", "must", "idea")
@@ -82,7 +83,7 @@ def order(items, first=None):
 
 
 def start(plan, *, legacy=False):
-    fields(plan, "goal source" if legacy else "goal source brief", "items")
+    fields(plan, "goal source" if legacy else "goal source brief", "items anchors")
     words(plan["goal"])
     words(plan["source"])
     items = plan.get("items", {})
@@ -167,7 +168,7 @@ def decision(state):
         "pause": "本次已暂停，不开始新操作",
         "inspect": "已有尝试，先查实际结果，不能直接重做",
         "change": "上次没有新证据，换验证方法或核实阻碍",
-        "review": "没有可直接推进的承诺，重读原约定并对照漏项",
+        "review": "用 --scan 重读原要求和补充，逐段核实交付，漏项先补回",
         "deliver": "承诺已经核验，不追加可选工作",
         "blocked": "尚有受阻项，保留恢复条件并交付能用的部分",
     }
@@ -195,8 +196,10 @@ def add(state, event, historical):
     items, key, item = state["items"], token(event["id"]), event["item"]
     require(key not in items, "标识已存在，不能覆盖原承诺")
     words(event["source"])
-    validate_item(item)
     origin = event["origin"]
+    if isinstance(item, dict):
+        item = {"kind": "idea" if origin == "idea" else "must", **item}
+    validate_item(item)
     require(origin in ("request", "gap", "bug", "idea"), "请区分新约定、漏项、缺陷和想法")
     require((origin == "idea") == (item["kind"] == "idea"), "想法不得自动升级为承诺")
     require((origin == "bug") == ("parent" in event), "仅缺陷需指定 parent")
@@ -392,8 +395,11 @@ def apply_checked(state, event):
         if row["kind"] != "idea"
     }
     reviewed = state.get("review")
+    original = tuple(state.get("anchors", []))
     update(state, event)
     op = event["op"]
+    if original:
+        requirements.match(original, state.get("anchors", []))
     rows = state["items"]
     if op == "add" and event["origin"] != "idea":
         before[event["id"]] = event["item"]["accept"], None
@@ -417,13 +423,15 @@ def apply_checked(state, event):
     if "brief" not in state:
         return  # A pre-upgrade pause or resume.
     retain = op in ("pause", "resume") or (op == "add" and event["origin"] == "idea")
-    expected = event["evidence"] if op == "finish" else reviewed if retain else None
+    expected = event.get("audit") if op == "finish" else reviewed if retain else None
     require(state.get("review") == expected, "复核结果与本次操作不符，本次操作未保存")
 
 
 def check_view(state, result):
     """Validate the public answer against raw commitments, including read-only recovery."""
     rows = state["items"]
+    if isinstance(state.get("review"), list):
+        requirements.verify(rows, state.get("anchors"), state["review"])
     for key, accept in state.get("brief", {}).items():
         row = rows.get(key)
         require(
@@ -462,7 +470,7 @@ def check_view(state, result):
     )
 
 
-def update(state, e, *, historical=False):
+def update(state, e, *, historical=False, replay=False):
     require(isinstance(e, dict) and isinstance(e.get("op"), str), "缺少 op 操作")
     op, items = e["op"], state["items"]
     pick = decision(state)
@@ -521,17 +529,25 @@ def update(state, e, *, historical=False):
         return
     require(historical or "brief" in state, "旧进度只供回读，先用 adopt 复核原约定再接续")
     if op == "finish":
-        fields(e, "op checked evidence", "files")
-        checked = e["checked"]
-        require(
-            historical
-            or (
-                isinstance(checked, list)
-                and sorted(token(k) for k in checked) == sorted(order(items))
-            ),
-            "复核清单不符，漏项先补回，想法不参与验收",
-        )
-        words(e["evidence"])
+        if replay and "anchors" not in state and "audit" not in e:
+            # Recorded before source snapshots existed. No new write uses this path.
+            fields(e, "op checked evidence", "files")
+            checked = e["checked"]
+            require(
+                historical
+                or (
+                    isinstance(checked, list)
+                    and sorted(token(k) for k in checked) == sorted(order(items))
+                ),
+                "旧版复核清单不符",
+            )
+            words(e["evidence"])
+            review = e["evidence"]
+        else:
+            fields(e, "op anchors audit", "files")
+            requirements.match(state.get("anchors", []), e["anchors"])
+            requirements.verify(items, e["anchors"], e["audit"])
+            review = e["audit"]
         expected = [
             list(x)
             for x in sorted(
@@ -547,11 +563,25 @@ def update(state, e, *, historical=False):
             sorted(e.get("files", [])) == expected,
             "最终文件与验收时不一致。按原清单用 --file 核对用户能拿到的每一份文件",
         )
-        state["review"] = e["evidence"]
+        if "anchors" in e:
+            state["anchors"] = e["anchors"]
+        state["review"] = review
         return
     if op == "try":
         begin(state, e, pick, historical)
         return
+    if op == "withdraw" or (op == "add" and e.get("origin") == "request"):
+        if not replay or "anchors" in state or "anchors" in e:
+            e = dict(e)
+            changes = e.pop("anchors", None)
+            require(changes, "请提供这次变更的原始要求")
+            # One instruction can both withdraw a promise and add a replacement.
+            # Re-reading the same change (or the full updated source) is idempotent.
+            current = state.get("anchors", [])
+            if changes[:len(current)] == current:
+                state["anchors"] = changes
+            elif current[-len(changes):] != changes:
+                state["anchors"] = current + changes
     if op == "add":
         add(state, e, historical)
         if e["origin"] == "idea":

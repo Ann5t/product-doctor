@@ -20,11 +20,18 @@ def trial(key, method="实际重开", **fields):
 
 
 def result(key, op="pass", evidence="关闭后重开，内容一致", **fields):
-    return dict(op=op, id=key, evidence=evidence, **fields)
+    return dict(op=op, id=key, evidence=evidence, **fields) | ({"request":evidence} if op=="withdraw" else {})
 
 
-def audit(*keys):
-    return dict(op="finish", checked=list(keys), evidence="复核原约定及后续修正，逐条对照交付物")
+def audit(*keys, text="交付原订功能", **outcomes):
+    entries = []
+    for i, key in enumerate(keys):
+        status, build = outcomes.get(key, ("pass", None))
+        entries.append(dict(part=min(i+1,len(text.splitlines())),id=key,status=status,
+                            build=build,seen=f"实测结果 {i+1} {key}"))
+        if key in keys[:i]:
+            entries[-1]["shared"] = "核对同一项原始约定和撤回"
+    return dict(op="finish", request=text, audit=entries)
 
 
 class ProgressTest(unittest.TestCase):
@@ -51,7 +58,7 @@ class ProgressTest(unittest.TestCase):
         return json.loads(p.stdout) if ok else p.stderr
 
     def start(self, items, **kw):
-        plan = dict(goal="完成约定的编辑和交接", source="交付清单及本轮消息", items=items,
+        plan = dict(goal="完成约定的编辑和交接", source="交付清单及本轮消息", request="交付原订功能", items=items,
                     brief={k:v["accept"] for k,v in items.items() if v["kind"] != "idea"})
         r = self.call("abc","--start",data=plan,**kw)
         if isinstance(r,dict):
@@ -63,6 +70,24 @@ class ProgressTest(unittest.TestCase):
         if ok:
             self.rev = r["rev"]
         return r
+
+    def test_original_scan_is_blind_and_source_is_reread_at_finish(self):
+        source = self.base / "验收原件.txt"
+        source.write_text("保存草稿，重新打开", encoding="utf-8-sig")
+        self.assertEqual(self.call("--scan","--request",source),{"1":"保存草稿","2":"重新打开"})
+        self.assertFalse(self.home.exists())
+        plan = dict(goal="测试", source="约定", brief={"save":"保存","use":"读取"})
+        self.rev = self.call("abc","--start","--request",source,data=plan)["rev"]
+        for k in ("save","use"):
+            self.act(trial(k))
+            self.act(result(k))
+        check = dict(op="finish",audit=[
+            dict(part=1,id="save",status="pass",seen="保存文件可见"),
+            dict(part=2,id="use",status="pass",seen="重开后保留原内容")])
+        source.write_text("保存草稿，删除记录",encoding="utf8")
+        self.call("abc","--at",self.rev,"--request",source,data=check,ok=False)
+        source.write_text("保存草稿，重新打开",encoding="utf8")
+        self.assertTrue(self.call("abc","--at",self.rev,"--request",source,data=check)["complete"])
 
     def test_handoff_priorities_and_end(self):
         self.assertEqual(self.call(), [])
@@ -79,7 +104,7 @@ class ProgressTest(unittest.TestCase):
         self.act(trial("charts"))
         self.assertEqual(self.act(result("charts",evidence="打开导出文件，图例正确"))["action"],"review")
         self.act(audit("edit","charts"),False)
-        stopped = self.act(audit("charts","watch","edit"))
+        stopped = self.act(audit("charts","watch","edit",watch=("block",None)))
         self.assertEqual(stopped["action"],"blocked")
         self.assertFalse(stopped["complete"])
         self.assertEqual(self.act(result("watch","reopen","已接入测试表"))["next"],"watch")
@@ -105,7 +130,7 @@ class ProgressTest(unittest.TestCase):
         self.act(result("edit","sample","新目标已改正"))
         self.act(trial("edit","打发布包",build="c",full=True))
         self.act(result("edit",evidence="两种目标安装后重开成功"))
-        self.assertTrue(self.act(audit("edit"))["complete"])
+        self.assertTrue(self.act(audit("edit",edit=("pass","c")))["complete"])
 
     def test_false_finish_does_not_erase_scope(self):
         self.start({"run":item("可重开"),"note":item("主题","idea")})
@@ -169,12 +194,12 @@ class ProgressTest(unittest.TestCase):
         self.assertEqual(r["blocked"],["b"])
         self.act(trial("c"))
         self.act(result("c"))
-        self.assertEqual(self.act(audit("a","b","c"))["action"],"blocked")
+        self.assertEqual(self.act(audit("a","b","c",a=("waiting",None),b=("block",None)))["action"],"blocked")
         other = self.base / "项目 乙"
         other.mkdir()
         self.assertEqual(self.call(root=other),[])
         self.call("abc",root=other,ok=False)
-        self.call("abc","--start",root=other,data=dict(goal="另一个目标",source="订单",brief={"z":"导出"}))
+        self.call("abc","--start",root=other,data=dict(goal="另一个目标",source="订单",request="导出",brief={"z":"导出"}))
         self.assertEqual(self.call("abc")["action"],"blocked")
         self.assertEqual(self.call("abc",root=other)["next"],"z")
 
@@ -190,13 +215,13 @@ class ProgressTest(unittest.TestCase):
 
     def test_changed_scope_and_no_optional_work(self):
         self.start({"base":item("保留原有操作"),"labels":item("美化","idea")})
-        self.act({"op":"add","id":"rename","item":item("支持更名"),"origin":"request","source":"用户追加"})
+        self.act({"op":"add","id":"rename","item":item("支持更名"),"origin":"request","source":"用户追加","request":"更名"})
         self.act(result("base","withdraw","用户明确取消原功能"))
         self.assertEqual(self.call("abc")["next"],"rename")
         self.act(trial("rename"))
         self.act(result("rename",evidence="保存后新标题存在"))
         self.act({"op":"add","id":"more","origin":"idea","source":"以后考虑","item":item("统计","idea")})
-        self.assertTrue(self.act(audit("base","rename"))["complete"])
+        self.assertTrue(self.act(audit("base","rename","base",text="交付原订功能\n更名\n用户明确取消原功能",base=("withdraw",None)))["complete"])
         self.assertEqual(self.call("abc")["ideas"],["labels","more"])
 
     def test_new_idea_does_not_restart_a_finished_job(self):
@@ -208,7 +233,7 @@ class ProgressTest(unittest.TestCase):
                           item=item("切换布局","idea")))
         self.assertEqual(r["action"],"deliver")
         self.assertTrue(r["complete"])
-        self.assertEqual(self.act(dict(op="add",id="new",origin="request",source="用户补充",
+        self.assertEqual(self.act(dict(op="add",id="new",origin="request",source="用户补充",request="补充项目",
                                        item=item("新增承诺"),affects=[],reason="独立工作"))["next"],"new")
 
     def test_user_order_has_priority_but_respects_dependencies(self):

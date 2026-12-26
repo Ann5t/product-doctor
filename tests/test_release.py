@@ -180,7 +180,7 @@ class ReleaseTest(unittest.TestCase):
         for asset in self.files:
             args.extend(["--asset", str(asset)])
         with patch.dict(os.environ, CODEX_HOME=str(self.root.parent/"home")), patch.object(sys,"argv",args):
-            progress.ledger(self.root, "iteration", 0, dict(goal="目标", source="任务",
+            progress.ledger(self.root, "iteration", 0, dict(goal="目标", source="任务", request="发布后复核",
                             brief={"next":"私人内容"}))
             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(vr.main(), 0)

@@ -18,7 +18,13 @@ from scripts import acceptance, progress as p
 
 
 def plan(brief, **items):
-    return dict(goal="交付离线工具", source="原始验收约定", brief=brief, items=items)
+    return dict(
+        goal="交付离线工具",
+        source="原始验收约定",
+        request="交付离线工具",
+        brief=brief,
+        items=items,
+    )
 
 
 def trial(key, method="重启后核对", build="r2", **options):
@@ -35,14 +41,34 @@ def trial(key, method="重启后核对", build="r2", **options):
 
 
 def event(key, op="pass", proof="关掉重开，结果一致", **extra):
+    if op == "withdraw":
+        extra["request"] = proof
     return dict(op=op, id=key, evidence=proof, **extra)
 
 
-def finish(*keys):
+def finish(*keys, text="交付离线工具", **results):
+    audit = []
+    for i, key in enumerate(keys):
+        status, build = results.get(key, ("pass", "r2"))
+        audit.append(
+            dict(
+                part=min(i + 1, len(text.splitlines())),
+                id=key,
+                status=status,
+                build=build,
+                seen=f"入口 {key} 第 {i + 1} 项实测",
+            )
+        )
+    return dict(op="finish", request=text, audit=audit)
+
+
+def old_finish(*keys):
     return dict(op="finish", checked=list(keys), evidence="与原约定和最终产物逐项比对")
 
 
 def addition(key, origin, **fields):
+    if origin == "request":
+        fields["request"] = "补充原要求"
     return dict(
         op="add",
         id=key,
@@ -94,6 +120,106 @@ class AcceptanceTest(unittest.TestCase):
         self.reject(finish("download"))
         self.assertTrue(self.send(finish("local", "download"))["complete"])
 
+    def test_original_request_identifies_a_gap_neither_list_contains(self):
+        request = "发布更新并启用本机版本"
+        start = dict(plan({"get": "可以下载"}), request=request)
+        self.reject(dict(start, anchors=["copied"]))
+        self.send(start, trial("get"), event("get"))
+        download = dict(id="get", part=1, status="pass", build="r2", seen="已下载 r2")
+        check = dict(op="finish", request=request, audit=[download])
+        self.reject(old_finish("get"))
+        self.reject(check)
+        self.reject(dict(check, request="发布更新"))
+        self.reject(dict(check, audit=[download, dict(download, part=2, seen="访客下载成功")]))
+        self.reject(dict(check, audit=[download, dict(download, part=2, shared="同一内容")]))
+        self.send(
+            addition("local", "gap", affects=[], reason="安装不影响已发布文件"),
+            trial("local"),
+            event("local", proof="重开本机版本 r2"),
+        )
+        installed = dict(id="local", part=2, status="pass", build="r2", seen="新会话加载了 r2")
+        self.reject(dict(check, audit=[download, dict(installed, build="r1")]))
+        self.assertTrue(self.send(dict(check, audit=[download, installed]))["complete"])
+        raw = p.ledger(self.root, "work", history=True)
+        self.assertEqual(len(raw), self.rev)
+        self.assertTrue(all("request" not in step["event"] for step in raw))
+        self.assertNotIn(request, json.dumps(raw, ensure_ascii=False))
+        with patch.object(p.requirements, "verify", side_effect=p.Stop("无法重放")):
+            with self.assertRaises(p.Stop):
+                p.ledger(self.root, "work")
+            self.assertEqual(p.ledger(self.root, "work", history=True), raw)
+
+    def test_recheck_includes_late_instructions_and_withdrawals(self):
+        self.send(
+            plan({"one": "打开"}),
+            addition("two", "request"),
+            event("one", "withdraw", "取消首项"),
+            trial("two"),
+            event("two"),
+        )
+        proof = dict(id="one", part=1, status="withdraw", seen="保留原入口")
+        second = dict(id="two", part=2, status="pass", seen="新版启用", build="r2")
+        closing = dict(op="finish", request="交付离线工具\n补充原要求", audit=[proof, second])
+        self.reject(closing)
+        cancelled = dict(proof, part=3, seen="按变更取消替换", shared="撤回的就是第一项")
+        full = dict(
+            closing, request=closing["request"] + "\n取消首项", audit=[proof, second, cancelled]
+        )
+        self.reject(dict(full, request="补充原要求\n交付离线工具\n取消首项"))
+        self.assertTrue(self.send(full)["complete"])
+
+    def test_one_correction_can_withdraw_and_replace_without_duplicating_the_source(self):
+        change = "取消旧入口。换成导出。"
+        self.send(
+            plan({"old": "旧入口"}),
+            dict(op="withdraw", id="old", evidence="用户撤销", request=change),
+        )
+        view = self.send(
+            dict(
+                op="add",
+                id="new",
+                origin="request",
+                source="新要求",
+                item={"accept": "导出"},
+                request=change,
+            )
+        )
+        self.assertEqual((view["next"], view["request_parts"]), ("new", 3))
+        self.assertEqual(p.ledger(self.root, "work")["items"]["new"]["kind"], "must")
+        self.send(trial("new"), event("new"))
+        self.assertTrue(
+            self.send(
+                dict(
+                    op="finish",
+                    request="交付离线工具。" + change,
+                    audit=[
+                        dict(part=1, id="old", status="withdraw", seen="无需原入口"),
+                        dict(
+                            part=2,
+                            id="old",
+                            status="withdraw",
+                            seen="核实撤回",
+                            shared="两段指同一入口",
+                        ),
+                        dict(part=3, id="new", status="pass", seen="导出有完整内容", build="r2"),
+                    ],
+                )
+            )["complete"]
+        )
+
+    def test_prior_brief_stays_readable_but_new_closures_require_the_source(self):
+        old = dict(goal="旧任务", source="原有需求", brief={"run": "启动"})
+        self.seed_legacy([self.root], [old, trial("run"), event("run"), old_finish("run")])
+        self.assertIn("legacy_review", p.ledger(self.root, "work"))
+        self.send(
+            event("run", "reopen", "需要复查"),
+            trial("run", "实际重开"),
+            event("run", proof="新版重开正常"),
+        )
+        self.reject(old_finish("run"))
+        self.assertTrue(self.send(finish("run", text="启动"))["complete"])
+        self.assertNotIn("legacy_review", p.ledger(self.root, "work"))
+
     def test_same_version_for_dependencies_different_order_only_allowed(self):
         self.send(
             plan(
@@ -108,7 +234,9 @@ class AcceptanceTest(unittest.TestCase):
         self.reject(trial("get", build="R2"))
         self.reject({k: v for k, v in trial("get").items() if k != "build"})
         self.send(trial("get"), event("get"), trial("report", build="docs"), event("report"))
-        self.assertTrue(self.send(finish("get", "edit", "report"))["complete"])
+        self.assertTrue(
+            self.send(finish("get", "edit", "report", report=("pass", "docs")))["complete"]
+        )
 
     def test_gap_and_request_reopen_previous_output_without_redoing_independent_work(self):
         self.send(
@@ -117,7 +245,7 @@ class AcceptanceTest(unittest.TestCase):
             event("doc"),
             trial("bundle", build="r1"),
             event("bundle"),
-            finish("doc", "bundle"),
+            finish("doc", "bundle", bundle=("pass", "r1")),
         )
         for origin, build_id in [("gap", "r2"), ("request", "r3")]:
             r = self.send(addition(origin, origin), trial(origin, build=build_id), event(origin))
@@ -135,7 +263,20 @@ class AcceptanceTest(unittest.TestCase):
             self.send(
                 trial("bundle", build=build_id), event("bundle", proof=build_id + " 实际安装成功")
             )
-        self.assertTrue(self.send(finish("doc", "bundle", "gap", "request"))["complete"])
+        self.assertTrue(
+            self.send(
+                finish(
+                    "doc",
+                    "request",
+                    "bundle",
+                    "gap",
+                    text="交付离线工具\n补充原要求",
+                    request=("pass", "r3"),
+                    bundle=("pass", "r3"),
+                    gap=("pass", "r3"),
+                )
+            )["complete"]
+        )
 
     def test_unmarked_output_needs_explicit_impact_assessment(self):
         self.send(plan({"package": "首次交付"}), trial("package"), event("package"))
@@ -178,7 +319,19 @@ class AcceptanceTest(unittest.TestCase):
         )
         self.reject(trial("check"))
         self.assertEqual(
-            self.send(finish("font", "editor", "pdf", "check", "help"))["action"], "blocked"
+            self.send(
+                finish(
+                    "font",
+                    "editor",
+                    "pdf",
+                    "check",
+                    "help",
+                    text="交付离线工具\n补充原要求\n撤回导出",
+                    pdf=("withdraw", None),
+                    check=("waiting", None),
+                )
+            )["action"],
+            "blocked",
         )
 
     def test_file_is_checked_again_at_finish_from_the_zip(self):
@@ -279,8 +432,11 @@ class AcceptanceTest(unittest.TestCase):
             return choose(**dict(facts, unfinished=False))
 
         with patch.object(acceptance.policy, "choose", wrong_input):
-            self.reject(finish("param", "phone"))
-        self.assertEqual(self.send(finish("param", "phone"))["action"], "blocked")
+            self.reject(finish("param", "phone", phone=("block", None)))
+        self.assertEqual(
+            self.send(finish("param", "phone", phone=("block", None)))["action"],
+            "blocked",
+        )
         with patch.object(acceptance.policy, "choose", wrong_input):
             with self.assertRaises(p.Stop):
                 p.ledger(self.root, "work")
@@ -302,7 +458,16 @@ class AcceptanceTest(unittest.TestCase):
             self.send(event("use", "detach", "用户要求改用内置样例", parent="in"))["next"], "use"
         )
         self.send(trial("use"), event("use"))
-        self.assertTrue(self.send(finish("in", "use"))["complete"])
+        self.assertTrue(
+            self.send(
+                finish(
+                    "use",
+                    "in",
+                    text="交付离线工具\n原输入撤回",
+                    **{"in": ("withdraw", None)},
+                )
+            )["complete"]
+        )
 
     def git(self, *args):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
@@ -331,7 +496,7 @@ class AcceptanceTest(unittest.TestCase):
             ),
             trial("run"),
             event("run"),
-            finish("run"),
+            old_finish("run"),
         ]
         with contextlib.closing(sqlite3.connect(folder / "progress.sqlite3")) as db, db:
             db.execute(
@@ -461,7 +626,9 @@ class AcceptanceTest(unittest.TestCase):
         self.reject(finish("run", "draft"))
         self.reject(trial("run", build="r2"))
         self.send(trial("run", build="r3"), event("run", proof="r3 启动时读回草稿"))
-        self.assertTrue(self.send(finish("run", "draft"))["complete"])
+        self.assertTrue(
+            self.send(finish("run", "draft", run=("pass", "r3"), draft=("pass", "r3")))["complete"]
+        )
 
     def test_cosmetic_changes_do_not_count_as_new_progress(self):
         self.send(
@@ -489,7 +656,7 @@ class AcceptanceTest(unittest.TestCase):
                 event("run"),
                 trial("get", build="r1"),
                 event("get"),
-                finish("run", "get"),
+                old_finish("run", "get"),
             ],
         )
         self.send(dict(op="adopt", brief={"run": "启动", "get": "能下载"}))

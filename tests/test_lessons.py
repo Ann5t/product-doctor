@@ -43,7 +43,7 @@ class LessonTest(unittest.TestCase):
             def record(job, rev, event):
                 return p.ledger(root, job, rev, event)
 
-            brief = dict(goal="检查导出", source="业务约定", brief={"verify": "连续点击按钮后没有反应"})
+            brief = dict(goal="检查导出", source="业务约定", request="检查导出", brief={"verify": "连续点击按钮后没有反应"})
             begin = dict(
                 op="try", id="verify", method="连续点击", why="确认实际结果", yes="接受", no="改进"
             )
@@ -96,7 +96,7 @@ class LessonTest(unittest.TestCase):
             root.mkdir()
             start = dict(
                 goal="离线交接",
-                source="用户交付要求",
+                source="用户交付要求", request="用户交付要求",
                 brief={"pack": "out/shift.zip"},
                 items={"pack": {"output": "file"}},
             )
