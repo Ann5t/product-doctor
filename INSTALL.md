@@ -4,7 +4,9 @@
 
 推送前的[文字检查](references/github-writing.md)由使用本技能的 Codex 会话执行。手动运行 `git push` 不会触发检查。安装不会授予 GitHub 写入权限。
 
-连续开发的[进度检查](references/progress.md)使用 Python 3 标准库和 SQLite。进度只保存在当前用户的 `$CODEX_HOME/product-doctor-state/`，与授权文件分开。更新不会导入旧会话，第一次接续旧项目时从原约定和现有交接核对。未安装 Python 时只能手动核对。
+连续开发的[进度检查](references/progress.md)使用 Python 3.9+ 标准库和 SQLite。Git 项目还需要支持 `git worktree list --porcelain -z` 的 Git。进度只保存在当前用户的 `$CODEX_HOME/product-doctor-state/`，与授权文件分开。更新不会导入旧会话，第一次接续旧项目时从原约定和现有交接核对。未安装 Python 时只能手动核对。
+
+同一 Git 仓库的工作树可找回任务，独立克隆互不共享。旧版记录可读，继续旧任务时由 Codex 先核对原始承诺。未登记的需求、实测是否充分仍需人工或模型判断。
 
 ## 1. 安装一次
 
@@ -27,7 +29,7 @@ python scripts/enable.py --apply
 python scripts/enable.py
 ```
 
-脚本只在用户级 `AGENTS.md` 末尾追加一段指引。有非空 `AGENTS.override.md` 时使用该文件。重复执行不重复追加。遇到不同的旧规则时保留原文件，对照现有内容合并。不要覆盖其他指引。只安装插件时不运行此脚本。
+检查模式按打包清单核对缺失或空文件。需要修复时用同一版本的完整包补齐。启用时脚本只在用户级 `AGENTS.md` 末尾追加一段指引。有非空 `AGENTS.override.md` 时使用该文件。重复执行不重复追加。遇到不同的旧规则时保留原文件，对照现有内容合并。不要覆盖其他指引。只安装插件时不运行此脚本。
 
 没有 Python 时，手动追加下段文字，换成实际安装路径。有旧版 `develop-software` 指引时，合并为一段，保留自定义约定，只留一个开发入口。
 
@@ -37,11 +39,13 @@ python scripts/enable.py
 <!-- product-doctor:end -->
 ```
 
-## 3. 验证与维护
+## 3. 验证安装
 
 重开 Codex，在另一个项目的新对话里直接问「想做一个字幕工具。先说你会怎么做，不联网、不改文件。」确认它能指出 Product Doctor 的实际路径，区分本地检查和未查的外部方案。普通知识问答不应启动开发流程。能找到文件只证明安装成功，指引可能受项目规则或上下文长度影响。
 
-- **更新**。在技能目录核对仓库来源和本地改动。干净的官方 Git 副本可用 `git pull --ff-only`，手动安装时先比对差异。更新后复查默认指引。旧版默认指引已指向同一个技能，更新技能即可沿用，新规则无需重复追加。
+## 更新与维护
+
+- **更新**。在技能目录核对仓库来源和本地改动。干净的官方 Git 副本可用 `git pull --ff-only`，手动安装时先比对差异。更新时覆盖完整技能目录中的分发文件，保留原有配置。运行 `python -B scripts/enable.py` 复查默认指引，再开新会话。旧版默认指引已指向同一个技能，更新技能即可沿用，新规则无需重复追加。
 - **取消默认**。只移除个人配置中从 `<!-- product-doctor:begin -->` 到 `<!-- product-doctor:end -->` 的整段，保留技能即可按需使用。
 - **项目记录**。换机重新安装能恢复通用方法。安装、更新和通用经验同步都不会上传项目记录。单独授权的 Git 自动交付只向对应项目仓库推送本次受托改动。
 - **需求访谈**。说「grill me with docs」可配合 [grill-with-docs](https://github.com/mattpocock/skills/tree/main/skills/engineering/grill-with-docs)、[grilling](https://github.com/mattpocock/skills/tree/main/skills/productivity/grilling) 和 [domain-modeling](https://github.com/mattpocock/skills/tree/main/skills/engineering/domain-modeling)。未安装时使用[内置流程](references/development.md)。
@@ -102,4 +106,4 @@ python scripts/enable.py
 }
 ```
 
-`python scripts/sync_lessons.py --status` 只检查本地配置和工作树。发布时另查账号与远端版本。同步由处理纠正的会话执行，脚本无法代替语义查重、隐私判断和行为验证。移走授权文件即可停用。换机后可从仓库恢复通用经验，发布授权需在新机单独确认。
+`python scripts/sync_lessons.py --status` 只检查本地配置和工作树。发布时另查账号与远端版本。同步由处理纠正的会话执行，预览时会提示相近经验，仍需核对语义、隐私和实际行为。移走授权文件即可停用。换机后可从仓库恢复通用经验，发布授权需在新机单独确认。

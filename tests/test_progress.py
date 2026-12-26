@@ -51,7 +51,8 @@ class ProgressTest(unittest.TestCase):
         return json.loads(p.stdout) if ok else p.stderr
 
     def start(self, items, **kw):
-        plan = dict(goal="完成约定的编辑和交接", source="交付清单及本轮消息", items=items)
+        plan = dict(goal="完成约定的编辑和交接", source="交付清单及本轮消息", items=items,
+                    brief={k:v["accept"] for k,v in items.items() if v["kind"] != "idea"})
         r = self.call("abc","--start",data=plan,**kw)
         if isinstance(r,dict):
             self.rev = r["rev"]
@@ -117,7 +118,8 @@ class ProgressTest(unittest.TestCase):
         self.act(audit("run","export"),False)
         old = self.rev
         self.act({"op":"add","id":"export","origin":"idea","item":item("导出"),"source":"想法"},False)
-        self.act({"op":"add","id":"export","origin":"gap","item":item("导出"),"source":"原清单第二项"})
+        self.act({"op":"add","id":"export","origin":"gap","item":item("导出"),"source":"原清单第二项",
+                  "affects":[],"reason":"独立功能"})
         self.call("abc","--at",old,data=audit("run"),ok=False)
         self.act(audit("run"),False)
         self.assertEqual(self.call("abc")["remaining"],["export"])
@@ -177,7 +179,7 @@ class ProgressTest(unittest.TestCase):
         other.mkdir()
         self.assertEqual(self.call(root=other),[])
         self.call("abc",root=other,ok=False)
-        self.call("abc","--start",root=other,data=dict(goal="另一个目标",source="订单",items={"z":item("导出")}))
+        self.call("abc","--start",root=other,data=dict(goal="另一个目标",source="订单",brief={"z":"导出"}))
         self.assertEqual(self.call("abc")["action"],"blocked")
         self.assertEqual(self.call("abc",root=other)["next"],"z")
 
@@ -213,7 +215,7 @@ class ProgressTest(unittest.TestCase):
         self.assertEqual(r["action"],"deliver")
         self.assertTrue(r["complete"])
         self.assertEqual(self.act(dict(op="add",id="new",origin="request",source="用户补充",
-                                       item=item("新增承诺")))["next"],"new")
+                                       item=item("新增承诺"),affects=[],reason="独立工作"))["next"],"new")
 
     def test_user_order_has_priority_but_respects_dependencies(self):
         self.start({"search":item("检索","core"),"index":item("索引"),"report":item("报表",needs=["index"])})

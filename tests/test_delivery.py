@@ -203,7 +203,7 @@ class DeliveryTest(unittest.TestCase):
                 self.name, self.branch, self.tip]
         with patch.dict(os.environ, CODEX_HOME=str(self.file.parents[1])), patch.object(sys,"argv",args):
             progress.ledger(self.root, "milestone", 0, dict(goal="私人目标", source="用户",
-                            items={"check":{"kind":"core","accept":"私人验收内容"}}))
+                            brief={"check":"私人验收内容"},items={"check":{"kind":"core"}}))
             with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(delivery.main(), 0)
             self.assertIn(self.tip, out.getvalue())

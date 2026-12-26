@@ -122,6 +122,22 @@ class SetupTest(unittest.TestCase):
                 self.assertFalse(self.rule.exists())
                 missing.rename(ref)
 
+    def test_each_distributed_file_is_checked_by_the_installer(self):
+        from scripts.manifest import FILES
+        self.enable("--apply")
+        original = self.rule.read_bytes()
+        for name in FILES:
+            with self.subTest(name=name):
+                file = self.skills / NAME / name
+                data = file.read_bytes()
+                try:
+                    file.unlink()
+                    self.enable(expected=2)
+                finally:
+                    file.write_bytes(data)
+        self.assertEqual(original, self.rule.read_bytes())
+        self.enable()
+
     def test_preserve_conflicts(self):
         self.codex.mkdir()
         for data in (b"custom <!-- product-doctor:begin -->", b"develop-software/SKILL.md",

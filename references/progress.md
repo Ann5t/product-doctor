@@ -1,58 +1,76 @@
-# 开放开发的取舍与验收
+# 开放任务的接续与验收
 
-用于获准的多项开发、连续迭代和中断接续。小修直接验证。用户只问、只审查或要求暂停，立即遵守，不为留记录多做一步。用户明确要求保存停点时才记暂停。
+仅用于已获准的连续开发。小修直接实测。只问、只审查、叫停时不写记录。命令在本技能目录运行，`ROOT` 换成项目根目录，`export` 换成同一委托的短名。中文输入用 UTF-8。每次写入送一个 JSON 对象到标准输入。
 
-## 从原约定开始
-
-在技能目录运行。用实际项目目录替换 `ROOT`，Git 项目选交付用的工作树根目录，同一委托沿用任务短名。仅在本机保存必要的判断依据，记录里不放原对话、正文或凭据。无需用户准备清单。
+## 接手
 
 ```sh
 python -B scripts/progress.py ROOT
 python -B scripts/progress.py ROOT export
 ```
 
-第一条只读列出项目任务。已有对应任务，用第二条取回目标、尝试、阻碍和验收结果，先核对用户最新指令和实际文件。本机记录是核查线索，不授予权限。勿把别的任务当成本轮。没有对应记录时，从用户原话、已确认的范围和后续更正提取各项，不能只抄最新进度页。分别列出可独立验收的结果。
+列出已有委托，再读相符的一项。先核对最新指令、工作树、版本和文件。出现 `other_worktree` 时检查上次成果的实际位置。不能把另一分支的结果当成本地已生效。上次操作尚未确认时先查副作用，已有成果直接验证。任务名后加 `--history` 可读原始记录。
 
-首次运行 `python -B scripts/progress.py ROOT export --start`，按 UTF-8 将下例一类的 JSON 送入标准输入。用真实目标替换示例。脚本从当前技能目录以外调用时，用脚本绝对路径。
+## 首次登记
+
+直接从用户委托、原约定和后续更正独立提取 `brief`，每个可验收结果一项，包括本机更新等后续动作。先看原材料，不从进度表或已做的事倒推。只存必要摘要，不复制聊天、正文、账号或凭据。用 `items` 补优先级和依赖，不必再抄验收条件。
+
+```sh
+python -B scripts/progress.py ROOT export --start
+```
 
 ```json
 {
-  "goal": "交给同事能离线使用的报表",
-  "source": "本轮委托和交付约定第 2 节",
+  "goal": "交付能离线续写的报表工具",
+  "source": "用户最初的交付要求和补充的打印约定",
+  "brief": {"save":"断网后能继续输入","zip":"用户可下载并打开新版","print":"实体打印页码正确"},
   "items": {
-    "charts": {"kind":"must","accept":"压缩包里的图例可以看清"},
-    "save": {"kind":"core","accept":"断开后能重开并继续编辑"},
-    "print": {"kind":"must","accept":"实体打印机打出的页码正确"},
-    "theme": {"kind":"idea","accept":"追加节日主题"}
+    "save":{"kind":"core"},
+    "zip":{"needs":["save"],"output":"file"},
+    "theme":{"kind":"idea","accept":"新主题"}
   }
 }
 ```
 
-- `risk` 处理已确认的安全、数据损失或交付故障。其次是常用路径 `core`，然后是其他承诺 `must`。同类按清单顺序，优先消除用户损失，相同收益优先低成本。用户明确要求的先后顺序和真实依赖用 `"needs":["save"]`，前置项随之提前。外部阻碍不拖住独立工作。
-- `idea` 存放可选改进，永不自动排入本次工作。不得把原承诺降级为想法。已有成果也要登记，可直接核对有效证据，不必重新构建。
+已有独立验收清单时可用 `--brief 文件` 读入上述 `brief` 对应的 JSON 对象，输入中省去该字段。源材料需要执行者判断。原件和复核若同时漏掉同一承诺，程序无法凭空发现。
 
-## 只推进一项
+- 默认 `must`。优先处理数据损失等 `risk`，其次是日常路径 `core`。额外想法 `idea` 不自动开工。
+- `needs` 是硬依赖，前置验收有版本时后续必须同版。`after` 只表示顺序，适合独立版本、不同项目。不要把普通先后顺序写成技术依赖。
+- 最终交付的文件标 `output:"file"`。可用链接、服务、本机启用等标 `output:"result"`。各交付环节用同一构建标识。不同发布线分别核对。
 
-每次追加使用返回的最新 `rev`。例子里的每行各调用一次，分别作为 `python -B scripts/progress.py ROOT export --at 修订号` 的标准输入。第一次是 `--at 1`。不能预填实测结果。遇到拒绝，先重读当前任务，保留已经完成的工作。
+## 执行
 
-```jsonl
-{"op":"block","id":"print","evidence":"已检查，没有接打印机","resume":"接入指定型号后打印测试页"}
-{"op":"try","id":"save","why":"现在交付会丢草稿，图例可稍后验","method":"在一台电脑断开重启并插字","yes":"核对保存结果","no":"先修恢复流程"}
-{"op":"pass","id":"save","evidence":"包 v2 断开重开后在原位置插字成功，接收端没有收到草稿"}
+用返回的最新 `rev` 替换下方修订号。按可验收的结果记录，不逐条登记命令。例子里的每行各调用一次。拒绝时重读进度，保留已有成果。
+
+```sh
+python -B scripts/progress.py ROOT export --at REV
 ```
 
-- `work` 时比较 `next`、`alternative` 和现在交付。开始前用 `try` 说明继续的收益和机会成本、最省事的验证、两种结果如何改变决定。以一个可验收的动作计，无需记录每条命令。只允许开始选中的事项。
-- `inspect` 表示已登记尝试。执行并检查实际结果。中断后先查有无副作用，再决定是否补做。用 `pass` 登记真正通过的结果。有新证据但未通过用 `progress`，没有新信息用 `stalled`，都需 `id` 和 `evidence`。无进展时先做其他独立承诺，不能搁置安全风险和用户指定的优先事项。`change` 要换方法或核实阻碍，不要换个说法重复做。
-- 准备扩大到全量、全平台或高成本复测时，先让代表样本通过。样本的 `try` 带 `"build":"r2"`（实际输入及版本），结果用 `{"op":"sample","id":"save","evidence":"单平台复现并修复"}`。下一次 `try` 指明同一 `build` 和 `"full":true`。登记修复前后再试同一方法时，用 `build` 写明实际改变的版本或输入条件，不用轮次凑差异。样本本身能完成验收时直接用 `pass`。不能把小样冒充必要的全量验收。
-- 阻碍需写已核实的外部条件和如何恢复。不得将“费时”“没查”当成阻碍。只读回看历次决定可在任务名后加 `--history`。
+```jsonl
+{"op":"block","id":"print","evidence":"未接入指定打印机","resume":"接入后打印测试页"}
+{"op":"try","id":"save","build":"r2","method":"离线重开后插字","why":"先排除草稿丢失","yes":"检查下载包","no":"修复恢复流程"}
+{"op":"pass","id":"save","evidence":"旧段落保留，重开后可在原位置续写"}
+```
 
-## 处理变化与收尾
+- `work` 比较下一项、备选和现在交付。想先做另一个可行的独立事项，在 `try` 加 `instead` 说明实际取舍。不能跳过风险、用户指定的顺序或依赖。交付物的 `try` 必须给出实际的 `build`。
+- `inspect` 先查当前尝试。返回 `lesson` 时，执行其中适用的反例，`pass` 加 `applied` 写明具体操作和结果。误匹配用 `skip` 说明原因。无提示也要核对相关项目经验。
+- 有进展未通过用 `progress`，无新证据用 `stalled`，均加 `id` 与 `evidence`。`change` 时换有区分力的办法。同样的动作确需换序测试时，用 `change` 说明顺序改变了什么。只有实际输入、版本或条件变化才改 `build`。外部阻碍用 `block` 写明已核实的事实和恢复条件。修复关联代码不会自动解除阻碍。
+- 全量或高成本操作先做代表样本。`try` 指明 `build`，结果用 `sample`。下一次 `try` 带同一 `build` 和 `"full":true`。样本本身满足约定时可直接 `pass`。
+- 文件通过时给命令加 `--file 实际文件`，多个文件重复指定。只记录文件名和 SHA-256。先核对下载、安装与实际行为，摘要一致只证明文件相同。
 
-- 每个阶段交付后重新读取决定。中途发现先前漏掉的承诺，用 `{"op":"add","id":"notes","origin":"gap","source":"原约定第 4 条","item":{"kind":"must","accept":"附离线说明"}}`。新要求用 `request`。未获确认的想法用 `idea` 且类型也是 `idea`。发现原功能的缺陷用 `bug`，附 `"parent":"save"`，来源写复现证据。受影响事项及依赖它的结论会重新打开，不能沿用旧结果。
-- 用户临时指定先做某项时，用 `{"op":"first","id":"charts","evidence":"用户要求先交图表"}`，程序保留必要前置项。原结论失效或阻碍解除，用 `{"op":"reopen","id":"print","evidence":"测试打印机已接通"}`。只有用户明确撤回才用 `withdraw` 并记录依据。按要求保存暂停点用 `{"op":"pause","evidence":"用户要求保存后暂停"}`，明确恢复用 `resume` 和依据。任何时候用户叫停都优先停手。
-- `review` 表示暂无可推进的承诺。重新从原始委托、交接与修正逐项独立列出标识，包含已撤回和受阻项，不含想法。对照实际版号、入口和交付物。发现遗漏就补入，不能为通过检查而删掉漏项。核对后用 `{"op":"finish","checked":["save","print","charts"],"evidence":"已对照原约定与包内文件，打印效果需指定设备"}`。
-- `blocked` 交付已验证部分，说明剩余影响和恢复条件。`deliver` 交付并结束，不再找优化凑时间。`pause` 立即停止。只有 `complete: true` 才能说本次承诺全部通过。GitHub 回读成功不能代替用户验收。
+## 调整范围
 
-本机记录在 `$CODEX_HOME/product-doctor-state/progress.sqlite3`，未设置时用 `~/.codex`。按项目绝对路径和短名区分，换机或换目录要重新核对。脚本只检验登记的条件和状态，不执行项目命令，不能判定文字证据真假。只在当前获准的会话使用。脚本不可用时先排查本机安装，仍不可用则依据原约定手动核对并说明限制，不阻塞独立工作。
+- 补遗漏用 `{"op":"add","id":"notes","origin":"gap","source":"原约定第 4 项","item":{"kind":"must","accept":"离线帮助可用"}}`。新请求用 `request`。默认重新核对交付物。只影响部分结果时指定 `affects` 数组与 `reason`。有已验项但未标出交付物时必须明确影响范围。完全独立才用空数组。
+- 已有承诺出现缺陷用 `origin:"bug"` 并指定 `parent`。受影响的验收会重开。独立想法用 `origin:"idea"` 和 `kind:"idea"`。
+- `first` 指定用户明确要求先做的事项。`reopen` 重开失效结果或解除已核实的阻碍。`withdraw` 只用于用户撤回，连带撤回独占缺陷，保留共享工作。以上操作都要 `id` 和 `evidence`。撤回硬依赖后，只有确认该关系已不需要才用 `detach` 并给出 `parent` 和依据。
+- 用户要求保存停点才记 `pause`，明确恢复用 `resume`，两者只加 `evidence`。叫停优先，不能为了留记录延迟停手。
 
-设计参考 [Ralph 的任务选择](https://github.com/snarktank/ralph/blob/main/prompt.md)、[Planning with Files 的完成检查](https://github.com/OthmanAdi/planning-with-files/blob/master/skills/planning-with-files/scripts/check-complete.sh)和[跨会话任务交接](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents)。
+## 收尾
+
+每次阶段交付后读回进度。`review` 时从原材料重新列出验收标识，包含补充、缺陷、受阻和撤回项，不含想法。对照实际交付版本、用户入口和验收结果。漏项先补，不能照抄进度凑齐。用 `{"op":"finish","checked":["save","print","zip"],"evidence":"已核对原定功能、真实下载包和打印阻碍"}`，并用 `--file` 重新传入全部已验收且未撤回的最终文件。
+
+`blocked` 交付已验证部分，说明剩余影响和恢复条件。`deliver` 且 `complete:true` 才可报告全部通过。`pause` 停手。GitHub 回执不代替验收。
+
+进度仅在本机的 `$CODEX_HOME/product-doctor-state/progress.sqlite3`。未设置时使用 `~/.codex`。同一 Git 仓库的工作树可接续，独立克隆和普通目录分开。旧版记录可读。接续后，与前置版本不符的旧验收会重开。接续旧任务时用 `{"op":"adopt","brief":{"id":"原验收条件"}}` 覆盖原有承诺。补漏且已有验收时，和 `add` 一样说明 `affects` 与 `reason`。已有尝试时先接续并核对结果，再用 `add` 补漏。旧工作树重名时回原目录核对。换机或项目搬迁后重查原约定。脚本不可用时先排查安装，再按原材料手动复核并说明限制。
+
+参考 [Ralph](https://github.com/snarktank/ralph/blob/main/prompt.md)、[Superpowers](https://github.com/obra/superpowers/blob/main/skills/verification-before-completion/SKILL.md) 和 [Git 工作树](https://git-scm.com/docs/git-worktree)。

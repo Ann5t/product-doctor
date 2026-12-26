@@ -1,9 +1,9 @@
 """Opt in to Product Doctor for development tasks in this user's Codex sessions."""
 import argparse
 import os
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 
 START = "<!-- product-doctor:begin -->"
 END = "<!-- product-doctor:end -->"
@@ -47,12 +47,16 @@ def configure(root, home, codex, apply=False):
     matches = [p for p in paths if (p / "SKILL.md").is_file()]
     if len(matches) != 1 or matches[0].resolve() != root.resolve():
         raise ValueError("请先确认只有一份用户级 product-doctor，并从该目录运行")
-    if not all((root / "scripts" / f).is_file() for f in ("verified_push.py", "verified_release.py", "progress.py")) or not all(
-        (root / "references" / name).is_file()
-        for name in ("development.md", "review.md", "verification.md", "progress.md",
-                     "lessons.md", "corrections.md", "verified-push.md", "verified-release.md", "github-writing.md")
-    ):
-        raise ValueError("技能资料缺失，请先补齐安装目录")
+    try:
+        if __package__:
+            from .manifest import FILES
+        else:
+            from manifest import FILES
+    except ImportError as exc:
+        raise ValueError("缺少安装清单，请补齐技能目录") from exc
+    missing = [name for name in FILES if not (root / name).is_file() or not (root / name).stat().st_size]
+    if missing:
+        raise ValueError("技能资料缺失，请先补齐 " + "、".join(missing))
     skill = locations[matches[0].parent.parent] + "/skills/product-doctor/SKILL.md"
     rule = guidance(skill)
     override = codex / "AGENTS.override.md"

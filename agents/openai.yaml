@@ -1,6 +1,6 @@
 interface:
   display_name: "Product Doctor"
-  short_description: "接续开发，按用户目标验收，检查剩余工作和何时交付，按授权同步 GitHub"
+  short_description: "接续开发，核对实际交付的版本与漏项，按授权同步 GitHub"
   default_prompt: "用 $product-doctor 查已有方案与旧错，接续开发时读回本机进度，按原约定验收和交付。"
 
 policy:

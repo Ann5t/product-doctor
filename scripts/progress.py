@@ -1,256 +1,91 @@
 """开放开发的本地验收记录。只读写判断所需的事实，不执行项目命令。"""
+
 import argparse
+import hashlib
 import json
 import os
-from pathlib import Path
-import re
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing
+from pathlib import Path
 
 if __package__:
+    from . import lessons
     from . import verified_push as vcs
+    from .acceptance import Stop, decision, require, start, token, update
 else:
+    import lessons
     import verified_push as vcs
-
-ORDER = ("risk", "core", "must", "idea")
-Stop = vcs.Stop
+    from acceptance import Stop, decision, require, start, token, update
 
 
-def require(ok, message):
-    if not ok:
-        raise Stop(message)
+def suggestion(state, key, method=""):
+    row = state["items"][key]
+    if row.get("lesson"):
+        return row["lesson"]
+    matched = lessons.matches(row["accept"] + " " + method, limit=1)
+    if not matched and row.get("output") == "file":
+        # A file is a user-facing delivery, even when its title is only a filename.
+        matched = lessons.matches("按已定范围交付", limit=1)
+    return next(iter(matched), None)
 
 
-def token(s):
-    require(isinstance(s, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", s),
-            "标识只用字母、数字、短横线和下划线，以字母或数字开头，最长 64 字符")
-    return s
-
-
-def words(s):
-    require(isinstance(s, str) and s.strip(), "请提供非空文字作为依据")
-    return " ".join(s.split()).casefold()
-
-
-def fields(data, required, optional=""):
-    require(isinstance(data, dict), "需要 JSON 对象")
-    missing = set(required.split()) - data.keys()
-    require(not missing, "缺少字段 " + " ".join(sorted(missing)))
-    require(data.keys() <= set((required + " " + optional).split()), "存在不支持的字段，请核对参数")
-
-
-def validate_item(item):
-    fields(item, "kind accept", "needs")
-    words(item["accept"])
-    require(item["kind"] in ORDER, "kind 选 risk、core、must 或 idea")
-    needs = item.get("needs", [])
-    require(isinstance(needs, list) and len({token(v) for v in needs}) == len(needs),
-            "needs 必须是无重复的依赖标识数组")
-
-
-def order(items, first=None):
-    """A prerequisite inherits the urgency of what it unlocks. Never promote an idea."""
-    result, visiting = [], set()
-
-    def visit(key):
-        require(key in items and items[key]["kind"] != "idea", "不能依赖缺失项或可选想法")
-        require(key not in visiting, "事项循环依赖")
-        if key in result:
-            return
-        visiting.add(key)
-        for parent in items[key].get("needs", []):
-            visit(parent)
-        visiting.remove(key)
-        result.append(key)
-
-    for key in sorted(items, key=lambda k: (k != first, ORDER.index(items[k]["kind"]))):
-        if items[key]["kind"] != "idea":
-            visit(key)
-    return result
-
-
-def start(plan):
-    fields(plan, "goal source items")
-    words(plan["goal"])
-    words(plan["source"])
-    items = plan["items"]
-    require(isinstance(items, dict) and items, "请列出原约定及验收条件")
-    for key, item in items.items():
-        token(key)
-        validate_item(item)
-    order(items)
-    return plan
-
-
-def decision(state):
-    items = state["items"]
-    remaining = [k for k in order(items, state.get("first"))
-                 if items[k].get("state") not in ("pass", "withdraw")]
-    ready = [k for k in remaining if items[k].get("state") != "block"
-             and not set(items[k].get("needs", [])).intersection(remaining)]
-    # After an uninformative attempt, prefer an independent obligation to a
-    # retry. Never displace a safety issue or the user's explicit direction.
-    if ready and not state.get("first") and items[ready[0]]["kind"] != "risk":
-        ready.sort(key=lambda k: items[k].get("state") == "stalled")
-    attempt = state.get("attempt")
-    selected = attempt["id"] if attempt else next(iter(ready), None)
-    if state.get("paused"):
-        action, selected = "pause", None
-    elif attempt:
-        action = "inspect"
-    elif selected:
-        action = "change" if items[selected].get("state") == "stalled" else "work"
-    elif not state.get("review"):
-        action = "review"
-    else:
-        action = "blocked" if remaining else "deliver"
-    reason = {
-        "pause": "本次已暂停，不开始新操作",
-        "inspect": "已有尝试，先查实际结果，不能直接重做",
-        "change": "上次没有新证据，换验证方法或核实阻碍",
-        "review": "没有可直接推进的承诺，重读原约定并对照漏项",
-        "deliver": "承诺已经核验，不追加可选工作",
-        "blocked": "尚有受阻项，保留恢复条件并交付能用的部分",
-    }
-    if action == "work":
-        reason["work"] = "现在交付会缺少 " + items[selected]["accept"]
-    return dict(action=action, reason=reason[action], next=selected, complete=action == "deliver",
-                alternative=next((k for k in ready if selected and k != selected), None),
-                remaining=remaining, blocked=[k for k in remaining if items[k].get("state") == "block"],
-                ideas=[k for k in items if items[k]["kind"] == "idea"])
-
-
-def add(state, event):
-    fields(event, "op id item origin source", "parent")
-    items, key, item = state["items"], token(event["id"]), event["item"]
-    require(key not in items, "标识已存在，不能覆盖原承诺")
-    words(event["source"])
-    validate_item(item)
-    origin = event["origin"]
-    require(origin in ("request", "gap", "bug", "idea"), "请区分新约定、漏项、缺陷和想法")
-    require((origin == "idea") == (item["kind"] == "idea"), "想法不得自动升级为承诺")
-    require((origin == "bug") == ("parent" in event), "仅缺陷需指定 parent")
-    if origin == "bug":
-        parent = token(event.get("parent"))
-        require(parent in items and items[parent]["kind"] != "idea"
-                and items[parent].get("state") != "withdraw", "缺陷应关联到受影响的承诺")
-        # Recheck the broken promise after its defect has been addressed.
-        invalidate(items, parent, event["source"])
-        items[parent].setdefault("needs", []).append(key)
-    items[key] = dict(item, origin=origin, source=event["source"])
-    order(items)
-
-
-def invalidate(items, key, evidence):
-    """Reopen downstream results tied to an invalidated acceptance check."""
-    todo = [key]
-    while todo:
-        current = todo.pop()
-        item = items[current]
-        item.pop("sample", None)
-        item.pop("resume", None)
-        item.update(state="open", evidence=evidence)
-        todo.extend(k for k, row in items.items() if current in row.get("needs", [])
-                    and (row.get("state") == "pass" or "sample" in row))
-
-
-def begin(state, e, pick):
-    fields(e, "op id method why yes no", "build full")
-    words(e["why"])
-    key = token(e["id"])
-    require(key == pick["next"], "请先处理优先事项或核实它的阻碍")
-    item = state["items"][key]
-    require(words(e["yes"]) != words(e["no"]), "两种结果都不会改变决定，跳过这次投入")
-    full = e.get("full", False)
-    require(type(full) is bool, "full 只能是布尔值")
-    build = words(e["build"]) if "build" in e else None
-    if full:
-        require(build and item.get("sample") == build, "先用同版代表样本验证，再扩大投入")
-    signature = [words(e["method"]), build, full]
-    require(signature not in item.get("tried", []), "该方法在相同条件下已经试过，请换方法或核实输入变化")
-    item.setdefault("tried", []).append(signature)
-    state["attempt"] = e
-
-
-def update(state, e):
-    require(isinstance(e, dict) and "op" in e, "缺少 op 操作")
-    op, items = e["op"], state["items"]
-    if op in ("pause", "resume"):
-        fields(e, "op evidence")
-        words(e["evidence"])
-        require(bool(state.get("paused")) == (op == "resume"), "核对暂停状态")
-        state["paused"] = e["evidence"] if op == "pause" else ""
-        return
-    require(not state.get("paused"), "已暂停，按用户要求恢复后再继续")
-    pick = decision(state)
-    attempt = state.get("attempt")
-    if op == "finish":
-        fields(e, "op checked evidence")
-        require(pick["action"] == "review", "还不能收尾，请查看当前决定")
-        checked = e["checked"]
-        require(isinstance(checked, list) and sorted(token(k) for k in checked) == sorted(order(items)),
-                "复核清单不符，漏项先补回，想法不参与验收")
-        words(e["evidence"])
-        state["review"] = e["evidence"]
-        return
-    if op == "try":
-        require(pick["action"] in ("work", "change"), "没有可开始的工作，先查看当前决定")
-        begin(state, e, pick)
-        return
-    if op == "add":
-        require(not attempt, "先记录已开始的尝试结果，避免重复执行")
-        add(state, e)
-        if e["origin"] == "idea":
-            return
-    else:
-        key = token(e.get("id"))
-        require(key in items and items[key]["kind"] != "idea", "不是已约定的事项")
-        row = items[key]
-        fields(e, "op id evidence" + (" resume" if op == "block" else ""))
-        proof = e["evidence"]
-        words(proof)
-        if op == "first":
-            require(not attempt and key in pick["remaining"], "先核对当前尝试和变更范围")
-            state["first"] = key
-        elif op in ("reopen", "withdraw"):
-            require(not attempt, "先核对当前尝试结果")
-            if op == "reopen":
-                require(row.get("state") in ("pass", "block", "withdraw"), "仅重开已验、受阻或撤回事项")
-            invalidate(items, key, proof)
-            if op == "withdraw":
-                row["state"] = "withdraw"
-        elif op == "block":
-            words(e["resume"])
-            require(key in pick["remaining"] and (not attempt or attempt["id"] == key),
-                    "先核对当前尝试或已验收结果")
-            state.pop("attempt", None)
-            row.pop("sample", None)
-            row.update(state=op, evidence=proof, resume=e["resume"])
-        else:
-            require(op in ("pass", "sample", "progress", "stalled"), "未知操作")
-            require(attempt and attempt["id"] == key, "缺少对应的尝试，先查当前进度")
-            require(words(proof) not in row.get("observed", []) or op == "stalled",
-                    "不要把旧证据重复当作进展，无变化请记录 stalled")
-            row.pop("sample", None)
-            if op == "sample":
-                require(not attempt.get("full") and "build" in attempt, "样本需注明 build，不能是全量操作")
-                row["sample"] = words(attempt["build"])
-            row.setdefault("observed", []).append(words(proof))
-            row.update(state=op, evidence=proof)
-            state.pop("attempt")
-    if op in ("pass", "withdraw") and state.get("first") == e["id"]:
-        state.pop("first")
-    state.pop("review", None)
+def receipts(event, paths):
+    require(
+        isinstance(event, dict) and not {"files", "lesson"}.intersection(event),
+        "请用 --file 交由程序读取文件",
+    )
+    if not paths:
+        return event
+    require(event.get("op") in ("pass", "finish"), "--file 仅用于 pass 和 finish")
+    files = []
+    for path in paths:
+        path = Path(path)
+        require(
+            path.is_file() and not path.is_symlink() and path.stat().st_size, "需提供已核对的非空文件"
+        )
+        digest = hashlib.sha256()
+        with path.open("rb") as f:
+            for data in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(data)
+        files.append([path.name, digest.hexdigest()])
+    require(len(set(map(tuple, files))) == len(files), "同一文件只传一次")
+    return dict(event, files=sorted(files))
 
 
 def summary(name, rev, state, detail=False):
     view = dict(job=name, rev=rev, goal=state["goal"], **decision(state))
+    if view["action"] in ("inspect", "work", "change"):
+        candidate = (
+            state["items"][view["next"]].get("lesson")
+            if view["action"] == "inspect"
+            else suggestion(state, view["next"])
+        )
+        if candidate:
+            view["lesson"] = candidate
+    if view["next"]:
+        row = state["items"][view["next"]]
+        if row.get("output"):
+            view["output"] = row["output"]
+        versions = {
+            key: state["items"][key]["build"]
+            for key in row.get("needs", [])
+            if state["items"][key].get("build")
+        }
+        if versions:
+            view["needs_build"] = versions
+    if "brief" not in state:
+        view["legacy"] = "旧版记录。继续同一委托前用 adopt 核对原约定"
     if detail:
-        view.update(source=state["source"], items={
-            k: {f: v for f, v in row.items() if f not in ("tried", "observed")}
-            for k, row in state["items"].items()
-        })
+        view["brief"] = state.get("brief", {})
+        view.update(
+            source=state["source"],
+            items={
+                k: {f: v for f, v in row.items() if f not in ("tried", "observed")}
+                for k, row in state["items"].items()
+            },
+        )
         for k in ("attempt", "review", "paused", "first"):
             if state.get(k):
                 view[k] = state[k]
@@ -262,17 +97,77 @@ def unique(pairs):
     return dict(pairs)
 
 
-def ledger(root, job=None, rev=None, event=None, history=False):
+def normalized(path):
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def git(root, *args):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    try:
+        return subprocess.check_output(
+            ["git", *args], cwd=root, env=env, timeout=12, stderr=subprocess.DEVNULL
+        ).decode("utf-8")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise Stop("无法确认 Git 工作树，核对仓库根目录和 Git 环境。进度未改变") from exc
+
+
+def common_dir(root):
+    return normalized(
+        git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip("\r\n")
+    )
+
+
+def project_keys(root):
+    """Share one ledger per local repository. Never group independent clones by URL."""
+    local = normalized(root)
+    if not (root / ".git").exists():
+        return [local]
+    key = "git:" + common_dir(root)
+    # v0.10 used absolute directories. Verify an old path still belongs to this repository
+    # before accepting its rows. Stale worktree registrations can outlive their checkout.
+    paths = {
+        normalized(row[9:])
+        for row in git(root, "worktree", "list", "--porcelain", "-z").split("\0")
+        if row.startswith("worktree ")
+    }
+    require(local in paths, "请核对所在工作树根目录")
+    return [key, local, *sorted(paths - {local})]
+
+
+def stored_keys(db, keys, job):
+    rows = db.execute(
+        "SELECT DISTINCT project, job FROM steps WHERE project IN ("
+        + ",".join("?" * len(keys))
+        + ")"
+        + (" AND job=?" if job else ""),
+        [*keys, job] if job else keys,
+    )
+    known = {}
+    for project, name in rows:
+        if project not in keys[:2] and project not in known:
+            if not (Path(project) / ".git").exists() or "git:" + common_dir(project) != keys[0]:
+                continue
+        known.setdefault(project, []).append(name)
+    if job and len(known) > 1:
+        require(keys[1] in known, "多个旧工作树有同名任务，请回对应目录确认，不能自动合并")
+        return [keys[1]], False
+    return list(known), True
+
+
+def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
     """One append per revision. Resolve the project at the CLI, never from a project file."""
     root = Path(root).resolve()
     require(root.is_dir(), "找不到项目目录")
-    project = os.path.normcase(str(root))
+    keys = project_keys(root)
+    local = normalized(root)
     if job is not None:
         token(job)
     write = rev is not None
     # Authorization files may deliberately be readable but not writable.
     path = vcs.user_file("progress.sqlite3", directory="product-doctor-state")
     if write:
+        event = receipts(event, paths)
         require(job and rev >= 0, "写入需要任务名和当前修订号")
         require(root not in path.resolve().parents, "请用项目目录，进度文件不能落进项目")
         if rev:
@@ -289,46 +184,91 @@ def ledger(root, job=None, rev=None, event=None, history=False):
             db.execute("""CREATE TABLE IF NOT EXISTS steps (
                 project TEXT, job TEXT, rev INTEGER, event TEXT NOT NULL,
                 PRIMARY KEY(project,job,rev)) WITHOUT ROWID""")
-        sql = "SELECT job, rev, event FROM steps WHERE project=?"
-        args = [project]
-        if job:
-            sql += " AND job=?"
-            args.append(job)
+        origins, unique_job = stored_keys(db, keys, job)
+        if write:
+            db.execute("""CREATE TABLE IF NOT EXISTS workdirs (
+                project TEXT, job TEXT, last_dir TEXT, PRIMARY KEY (project,job)) WITHOUT ROWID""")
+        locations = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workdirs'").fetchone():
+            for origin in origins:
+                for name, folder in db.execute(
+                    "SELECT job,last_dir FROM workdirs WHERE project=?", (origin,)
+                ):
+                    locations[origin, name] = folder
         tasks, log = {}, []
-        for name, number, data in db.execute(sql + " ORDER BY job,rev", args):
-            entry = json.loads(data, object_pairs_hook=unique)
-            if history:
-                log.append(dict(rev=number, event=json.loads(data)))
-            previous, state = tasks.get(name, (0, None))
-            require(number == previous + 1, "进度记录不连续，请先核实")
-            if previous:
-                update(state, entry)
-            else:
-                state = start(entry)
-            tasks[name] = number, state
+        sql = "SELECT job,rev,event FROM steps WHERE project=?" + (" AND job=?" if job else "")
+        for origin in origins:
+            args = [origin, job] if job else [origin]
+            for name, number, data in db.execute(sql + " ORDER BY job,rev", args):
+                entry = json.loads(data, object_pairs_hook=unique)
+                if history:
+                    log.append(dict(rev=number, event=json.loads(data)))
+                previous, state = tasks.get((origin, name), (0, None))
+                require(number == previous + 1, "进度记录不连续，请先核实")
+                if previous:
+                    update(state, entry, historical="brief" not in state)
+                else:
+                    state = start(entry, legacy="brief" not in entry)
+                tasks[origin, name] = number, state
+
+        def view(origin, name, number, state):
+            result = summary(name, number, state, detail=bool(job and not write))
+            location = locations.get((origin, name), origin)
+            if location != local:
+                result["other_worktree"] = location
+            return result
+
         if not job:
-            return [summary(name, *row) for name, row in tasks.items()]
-        current, state = tasks.get(job, (0, None))
+            return [view(origin, name, *row) for (origin, name), row in tasks.items()]
+        project = next(iter(origins), keys[0])
+        current, state = tasks.get((project, job), (0, None))
         if write:
             require(rev == current, "进度已变或同名任务存在，请读回后再决定")
+            if (
+                state
+                and event.get("op") == "try"
+                and isinstance(event.get("id"), str)
+                and event["id"] in state["items"]
+                and isinstance(event.get("method"), str)
+            ):
+                rule = suggestion(state, event["id"], event["method"])
+                if rule:
+                    event = dict(event, lesson=rule)
             data = json.dumps(event, ensure_ascii=False)
             if current:
                 update(state, event)
             else:
                 state = start(event)
+            # Keep every original revision intact when adopting a unique path-based job.
+            if unique_job and project != keys[0]:
+                db.execute(
+                    "UPDATE steps SET project=? WHERE project=? AND job=?", (keys[0], project, job)
+                )
+                project = keys[0]
+            db.execute("INSERT OR REPLACE INTO workdirs VALUES (?,?,?)", (project, job, local))
+            locations[project, job] = local
             current += 1
             db.execute("INSERT INTO steps VALUES (?,?,?,?)", (project, job, current, data))
         require(state is not None, "没有该任务，请核对项目和名称")
-        return log if history else summary(job, current, state, detail=not write)
+        return log if history else view(project, job, current, state)
 
 
 def after_delivery(root):
     """Git verification is independent. No changes to state, permissions or the Git receipt."""
     try:
         for row in ledger(root):
-            if row["action"] not in ("deliver", "pause", "blocked"):
-                print(f"本地进度 {row['job']} · {row['action']} · 待验 {len(row['remaining'])} 项。"
-                      "仅在同一委托内按 progress.py 的决定接续。", file=sys.stderr)
+            if row["action"] == "blocked":
+                print(
+                    f"本地进度 {row['job']} · 受阻 · 仍有 {len(row['remaining'])} 项未验。"
+                    "本次回执不代表全部完成，按原约定核对恢复条件。",
+                    file=sys.stderr,
+                )
+            elif row["action"] not in ("deliver", "pause"):
+                print(
+                    f"本地进度 {row['job']} · {row['action']} · 待验 {len(row['remaining'])} 项。"
+                    "仅在同一委托内按 progress.py 的决定接续。",
+                    file=sys.stderr,
+                )
     except (OSError, ValueError, sqlite3.Error, Stop, RecursionError):
         print("未能核对本地任务进度，请单独确认。GitHub 回执不受影响。", file=sys.stderr)
 
@@ -341,6 +281,8 @@ def main():
     mode.add_argument("--start", action="store_true", help="从标准输入读取初始验收清单")
     mode.add_argument("--at", type=int, help="仅当修订号仍相符时，从标准输入追加一个操作")
     mode.add_argument("--history", action="store_true", help="只读显示原约定及后续操作")
+    parser.add_argument("--file", type=Path, action="append", help="实际交付文件，可重复指定")
+    parser.add_argument("--brief", type=Path, help="独立整理的原始验收清单 JSON，仅与 --start 同用")
     args = parser.parse_args()
     try:
         if args.history or args.start or args.at is not None:
@@ -352,14 +294,26 @@ def main():
             if args.start:
                 rev = 0
             event = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"), object_pairs_hook=unique)
-        response = ledger(args.root, args.job, rev, event, args.history)
+        if args.brief:
+            require(
+                args.start and isinstance(event, dict) and "brief" not in event,
+                "仅在新任务开始时从一个来源提供 brief",
+            )
+            event["brief"] = json.loads(
+                args.brief.read_text(encoding="utf-8-sig"), object_pairs_hook=unique
+            )
+        require(not args.file or args.at, "--file 只在记录通过或复核时使用")
+        response = ledger(args.root, args.job, rev, event, args.history, args.file)
         print(json.dumps(response, ensure_ascii=False))
         return 0
     except Stop as exc:
         print(exc, file=sys.stderr)
     except (sqlite3.Error, OSError) as exc:
         code = getattr(exc, "sqlite_errorname", type(exc).__name__)
-        print(f"进度读取或保存失败（{code}），核对用户目录 product-doctor-state 及写入权限。", file=sys.stderr)
+        print(
+            f"进度读取或保存失败（{code}），核对用户目录 product-doctor-state、输入文件和权限。",
+            file=sys.stderr,
+        )
     except (ValueError, RecursionError):
         print("请核对 UTF-8 JSON 和本地记录，勿覆盖旧记录。", file=sys.stderr)
     return 2

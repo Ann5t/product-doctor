@@ -4,20 +4,11 @@ import sys
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from scripts.manifest import FILES
+
 ROOT = Path(__file__).resolve().parent
 NAME = "product-doctor"
-VERSION = "0.10.0-preview.1"
-FILES = (
-    "SKILL.md", "INSTALL.md", "agents/openai.yaml", "scripts/enable.py",
-    "scripts/progress.py", "references/progress.md",
-    "scripts/sync_lessons.py", "references/corrections.md", "references/lessons.md",
-    "scripts/verified_push.py", "references/verified-push.md",
-    "scripts/verified_release.py", "references/verified-release.md",
-    "references/development.md", "references/verification.md", "references/review.md",
-    "references/integrations.md", "references/walkthrough.md", "references/github-writing.md",
-    "references/github-build-or-reuse/github-evidence.md",
-    "references/github-build-or-reuse/LICENSE", "references/github-build-or-reuse/NOTICE.md",
-)
+VERSION = "0.11.0-preview.1"
 
 
 def build(dest, plugin=False):

@@ -4,17 +4,22 @@ import base64
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import unicodedata
+from pathlib import Path
+
+if __package__:
+    from . import lessons
+else:
+    import lessons
 
 ROOT = Path(__file__).resolve().parents[1]
 FILE = "references/lessons.md"
 BRANCH = "main"
 FIELDS = ("when", "check", "verify")
-HEADER = "| 适用情形 | 下次先查 | 如何复验 |\n| --- | --- | --- |\n"
+HEADER = lessons.HEADER
 MUTATION = """mutation($input: CreateCommitOnBranchInput!) {
   createCommitOnBranch(input: $input) { commit { oid } }
 }"""
@@ -136,7 +141,7 @@ def submit(repo, base, content):
     return oid
 
 
-def sync(proposal, publish=None):
+def sync(proposal, publish=None, distinct=None):
     repo, base = authorize()
     # Build from the committed blob, never from project files or an edited worktree.
     raw = run("git", "show", f"{base}:{FILE}")
@@ -146,9 +151,18 @@ def sync(proposal, publish=None):
         return "已覆盖，无需提交"
     content = updated.encode()
     digest = hashlib.sha256(f"{repo}\n{base}\n".encode() + content).hexdigest()
+    near = None
+    if action == "新增":
+        near = next(iter(lessons.matches(proposal["when"], text=original, limit=1)), None)
     if publish is None:
         visible = " | ".join(proposal[field] for field in FIELDS)
-        return f"待{action} {visible}\n请完成脱敏、语义去重和正反例验证\n{digest}"
+        notice = ""
+        if near:
+            notice = (f"相近经验 {near['when']} | {near['check']} | {near['verify']}\n"
+                      f"同义则复用。确有不同才在发布时加 --distinct {near['id']}\n")
+        return f"{notice}待{action} {visible}\n请完成脱敏、语义去重和正反例验证\n{digest}"
+    if distinct != (near["id"] if near else None):
+        raise Stop("相近经验尚未核对或清单改变，先重新预览。语义相同无需提交")
     if publish != digest:
         raise Stop("内容或版本有变化，请重新预览验证")
     oid = submit(repo, base, content)
@@ -179,13 +193,16 @@ def main():
     mode.add_argument("--status", action="store_true", help="仅检查本机授权和工作树")
     mode.add_argument("--preview", action="store_true", help="从标准输入读取脱敏后的 JSON，仅本地检查")
     mode.add_argument("--publish", metavar="SHA256", help="提交与已复核预览一致的一条规则")
+    cli.add_argument("--distinct", help="复核后确认适用条件有别的相近经验标识")
     args = cli.parse_args()
+    if args.distinct and not args.publish:
+        cli.error("--distinct 只用于发布前查重")
     try:
         if args.status:
             print("本机已授权", *authorize())
         else:
             proposal = json.loads(sys.stdin.buffer.read(4096).decode("utf-8-sig"))
-            print(sync(proposal, args.publish))
+            print(sync(proposal, args.publish, args.distinct))
     except Stop as exc:
         print(exc, file=sys.stderr)
         return 1
