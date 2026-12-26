@@ -171,10 +171,13 @@ def closings(progress):
 
 def clauses(acceptance, progress):
     """Only booleans and fixed constructors go into the kernel, never user text."""
+    from proofs.changes import changes
+
     for name, rows in (
         ("view", views(progress)),
         ("trial", trials(acceptance)),
         ("closing", closings(progress)),
+        *changes(progress),
     ):
         group = []
         for row in rows:

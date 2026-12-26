@@ -330,7 +330,10 @@ class AcceptanceTest(unittest.TestCase):
         )
         r = self.send(event("pdf", "withdraw", "用户取消 PDF"))
         self.assertEqual(r["remaining"], ["help"])
-        self.assertEqual(self.send(event("pdf", "reopen", "用户恢复 PDF"))["next"], "font")
+        self.assertEqual(
+            self.send(event("pdf", "reopen", "用户恢复 PDF", request="恢复 PDF 功能"))["next"],
+            "font",
+        )
 
     def test_shared_defect_remains_and_withdrawal_is_not_a_pass(self):
         self.send(
@@ -554,7 +557,9 @@ class AcceptanceTest(unittest.TestCase):
         self.seed_legacy([linked])
         prev = p.ledger(self.root, "work")
         self.assertEqual(prev["rev"], 4)
-        self.assertTrue(prev["complete"])
+        self.assertFalse(prev["complete"])
+        self.assertTrue(prev["historical_complete"])
+        self.assertEqual(prev["action"], "review")
         self.assertTrue(prev["other_worktree"])
         self.assertTrue(prev["legacy"])
         self.reject(trial("run"))
@@ -596,6 +601,69 @@ class AcceptanceTest(unittest.TestCase):
         self.git("clone", "--no-local", str(self.root), str(clone))
         self.assertEqual(p.ledger(clone), [])
         self.assertFalse(any(clone.glob("*.sqlite3")))
+
+    def test_reused_path_cannot_inherit_progress_from_another_project(self):
+        for use_git in (False, True):
+            with self.subTest(git=use_git):
+                if use_git:
+                    self.git("init", "-q")
+                name = "repo" if use_git else "folder"
+                p.ledger(self.root, name, 0, plan({"old": "旧项目"}))
+                previous = self.root.parent / ("retired-" + name)
+                self.assertEqual(previous.parent.resolve(), self.root.resolve().parent)
+                self.root.rename(previous)
+                self.root.mkdir()
+                if use_git:
+                    self.git("init", "-q")
+                self.assertEqual(p.ledger(self.root), [])
+                with self.assertRaises(p.Stop):
+                    p.ledger(self.root, name)
+                view = p.ledger(self.root, name, 0, plan({"new": "当前项目"}))
+                self.assertEqual(view["next"], "new")
+
+    def test_one_clause_replacement_survives_interrupt_and_independent_work(self):
+        change = "把上传改成本地导出。"
+        view = self.send(
+            plan({"ship": "上传", "other": "独立核对"}, ship={"output": "result"}),
+            trial("ship"),
+            event("ship", "withdraw", change),
+            trial("other", mode="read"),
+            event("other"),
+        )
+        self.assertEqual((view["action"], view["next"]), ("inspect", "ship"))
+        self.assertIn("ship", view["withdrawn"])
+        self.reject(event("ship", proof="命令已返回"))
+        view = self.send(
+            event("ship", "progress", "已确认没有上传", effect="absent"),
+            dict(
+                op="add",
+                id="save",
+                origin="request",
+                source="同一次更改",
+                item={"accept": "本地导出"},
+                request=change,
+                part=2,
+                affects=[],
+                reason="独立核对不受影响",
+            ),
+        )
+        self.assertEqual(view["request_parts"], 2)
+        self.assertEqual(view["bindings"]["save"], [2])
+        self.assertEqual(view["next"], "save")
+
+    def test_explicit_read_interruption_does_not_require_submission_receipt(self):
+        view = self.send(
+            plan({"lookup": "查询版本"}, lookup={"output": "result"}),
+            trial("lookup", mode="read"),
+            event("lookup", "block", "断线", resume="恢复网络"),
+            event("lookup", "reopen", "已联网"),
+        )
+        self.assertEqual(view["action"], "work")
+        self.assertNotIn("confirm_effect", view)
+        self.assertEqual(
+            self.send(trial("lookup", method="读另一镜像", mode="read"), event("lookup"))["action"],
+            "review",
+        )
 
     def test_user_can_cancel_in_flight_without_reporting_success(self):
         r = self.send(
@@ -653,7 +721,10 @@ class AcceptanceTest(unittest.TestCase):
         r = self.send(event("pdf", "withdraw", "用户取消 PDF"))
         self.assertEqual((r["action"], r["next"]), ("work", "help"))
         self.reject(event("font", proof="迟到的报告"))
-        self.assertEqual(self.send(event("pdf", "reopen", "用户恢复 PDF"))["next"], "font")
+        self.assertEqual(
+            self.send(event("pdf", "reopen", "用户恢复 PDF", request="恢复 PDF 功能"))["next"],
+            "font",
+        )
 
     def test_adopting_a_late_gap_rechecks_affected_legacy_output(self):
         self.seed_legacy([self.root])

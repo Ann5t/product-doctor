@@ -48,6 +48,7 @@ def capture(event, initial):
     if (
         initial
         or op in ("finish", "withdraw")
+        or (op == "reopen" and "request" in event)
         or (op == "add" and event.get("origin") == "request")
         or (op == "add" and event.get("origin") == "gap" and "request" in event)
         or (op == "adopt" and "bindings" in event)
@@ -78,6 +79,30 @@ def obligations(items):
     return [key for key, row in items.items() if row["kind"] != "idea"]
 
 
+def active(items):
+    """Only a live obligation can carry impact, versions or a delivery."""
+    return [key for key in obligations(items) if items[key].get("state") != "withdraw"]
+
+
+def outputs(items):
+    return [key for key in active(items) if items[key].get("output")]
+
+
+def numbers(value, allowed, field):
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(type(n) is int and n in allowed for n in value)
+        or len(value) != len(set(value))
+    ):
+        raise Stop(f"请给 {field} 提供范围内不重复的原文段号数组")
+    return list(value)
+
+
+def parts_for(value, allowed):
+    return numbers([value] if type(value) is int else value, allowed, "part")
+
+
 def initial(items, anchors, bindings=None):
     """Bind before observing outcomes. Extra clauses stay visible until a gap is filled."""
     keys = obligations(items)
@@ -85,20 +110,24 @@ def initial(items, anchors, bindings=None):
         return {key: [min(i, len(anchors))] for i, key in enumerate(keys, 1)}
     if not isinstance(bindings, dict) or set(bindings) != set(keys):
         raise Stop("bindings 须列出每个承诺的原文段号，不含可选想法")
-    for key, numbers in bindings.items():
-        if (
-            not isinstance(numbers, list)
-            or not numbers
-            or not all(type(n) is int and 1 <= n <= len(anchors) for n in numbers)
-            or len(numbers) != len(set(numbers))
-        ):
-            raise Stop(f"请给 {key} 提供不重复的原文段号数组")
-    return {key: list(numbers) for key, numbers in bindings.items()}
+    allowed = range(1, len(anchors) + 1)
+    return {key: numbers(value, allowed, key) for key, value in bindings.items()}
 
 
 def unbound(state):
     assigned = {n for numbers in state["bindings"].values() for n in numbers}
     return sorted(set(range(1, len(state["anchors"]) + 1)) - assigned)
+
+
+def suspend_change(state):
+    """Keep unassigned clauses while a receipt takes priority over a scope change."""
+    batch = state.get("change")
+    if not batch:
+        return
+    if batch.get("replacement") or any(n >= batch["first"] for n in unbound(state)):
+        batch["reserved"] = list(batch["used"])
+    else:
+        state.pop("change")
 
 
 def change(state, e):
@@ -107,7 +136,8 @@ def change(state, e):
     links = state["bindings"]
     current = state["anchors"]
     cancel = e["op"] == "withdraw"
-    origin = "withdraw" if cancel else e["origin"]
+    restore = e["op"] == "reopen"
+    origin = e["op"] if cancel or restore else e["origin"]
     if origin == "bug":
         if "part" in e or "restates" in e:
             raise Stop("缺陷沿用所属承诺的原文段号")
@@ -115,8 +145,6 @@ def change(state, e):
         return
     supplied = e.get("part")
     incoming = e.get("anchors")
-    if "part" in e and type(supplied) is not int:
-        raise Stop("part 须为原文段号")
     if origin == "gap":
         if "restates" in e:
             raise Stop("补漏使用 part，只有用户变更能重申已有约定")
@@ -138,48 +166,68 @@ def change(state, e):
         if previous and incoming in (previous["source"], current):
             batch = previous
         else:
-            delta = incoming[len(current) :] if incoming[: len(current)] == current else incoming
-            if not delta or not any(d not in current for d in delta):
+            full = incoming[: len(current)] == current
+            delta = incoming[len(current) :] if full else incoming
+            if not delta or not ((restore and full) or any(d not in current for d in delta)):
                 raise Stop("未找到新的变更依据，请提供本次补充或撤回的原文")
-            batch = dict(source=delta, first=len(current) + 1, used=[])
+            batch = dict(source=delta, first=len(current) + 1, used=[], full=full)
             state["change"] = batch
             state["anchors"] = current = current + delta
-        allowed = range(batch["first"], len(current) + 1)
+        reserved = set(batch.get("reserved", ()))
+        if origin == "request" and "part" in e:
+            reserved.difference_update(batch.get("replacement", ()))
+        allowed = [n for n in range(batch["first"], len(current) + 1) if n not in reserved]
         choices = [n for n in allowed if n not in batch["used"]]
         # A two-part replacement conventionally names the cancellation first.
         # Multiple changes in a different order can name their exact part explicitly.
         if not cancel and len(choices) == 2:
             choices.reverse()
-    number = supplied if supplied is not None else next(iter(choices), None)
-    if type(number) is not int or number not in allowed:
-        raise Stop("请用 part 指明本次变更对应的原文段号，漏掉的原文用 gap 连同完整 request 补回")
+    selected = parts_for(supplied if "part" in e else next(iter(choices), None), allowed)
     if origin != "gap":
-        if current[number - 1] in current[: batch["first"] - 1]:
-            raise Stop("不能用旧要求充当新的变更依据，请核对 part")
-        batch["used"].append(number)
-        # One message can also reaffirm pending work. This is limited to new clauses
-        # and cannot lend evidence from an already accepted result to another item.
+
+        def assign(values):
+            if any(
+                current[n - 1] in current[: batch["first"] - 1]
+                and not (
+                    restore and batch.get("full") and current[n - 1] == current[links[key][0] - 1]
+                )
+                for n in values
+            ):
+                raise Stop("不能用旧要求充当新的变更依据，请核对 part")
+            batch["used"].extend(values)
+
+        assign(selected)
+        if (
+            cancel
+            and len(batch["source"]) == 1
+            and (
+                state.get("attempt", {}).get("interrupted")
+                or any("pending" in row for row in state["items"].values())
+            )
+        ):
+            batch["replacement"] = selected
+        if origin == "request":
+            batch.pop("replacement", None)
         restates = e.get("restates", {})
         if not isinstance(restates, dict):
             raise Stop("restates 应是待验事项到本次重申段号的映射")
-        for target, n in restates.items():
+        for target, value in restates.items():
+            extra = parts_for(value, allowed)
             if (
                 target not in links
                 or target == key
-                or type(n) is not int
-                or n not in allowed
-                or n in batch["used"]
+                or set(extra).intersection(batch["used"])
                 or state["items"][target].get("state") in ("pass", "withdraw")
             ):
                 raise Stop("重申只能指向待验事项和本次尚未分配的段号")
-            links[target].append(n)
-            batch["used"].append(n)
-    if cancel:
-        if number in links[key]:
-            raise Stop("这段原文已经用于该项，撤回需要新的变更依据")
-        links[key].append(number)
+            assign(extra)
+            links[target].extend(extra)
+    if cancel or restore:
+        if set(selected).intersection(links[key]):
+            raise Stop("这段原文已经用于该项，撤回或恢复需要新的变更依据")
+        links[key].extend(selected)
     else:
-        links[key] = [number]
+        links[key] = selected
 
 
 def verify(items, anchors, audit, bindings=None):

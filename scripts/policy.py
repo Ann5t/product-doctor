@@ -1,5 +1,23 @@
 """Finite, side-effect free decisions. proofs/check.py links these functions to Lean."""
 
+OPS = (
+    "pause",
+    "resume",
+    "try",
+    "finish",
+    "pass",
+    "sample",
+    "progress",
+    "stalled",
+    "adopt",
+    "block",
+    "withdraw",
+    "add",
+    "first",
+    "reopen",
+    "detach",
+)
+
 
 def choose(*, paused, pending, ready, stalled, reviewed, unfinished):
     if paused:
@@ -15,6 +33,8 @@ def choose(*, paused, pending, ready, stalled, reviewed, unfinished):
 
 def permits(action, op):
     """Phase permission only. The caller checks the target, evidence and revision."""
+    if op not in OPS:
+        return False
     if action == "pause":
         return op == "resume"
     if op == "try":

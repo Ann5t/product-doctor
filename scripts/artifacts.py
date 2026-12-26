@@ -5,8 +5,10 @@ import os
 from pathlib import Path
 
 if __package__:
+    from . import requirements
     from .verified_push import Stop
 else:
+    import requirements
     from verified_push import Stop
 
 
@@ -54,17 +56,10 @@ def upstream(items, parents):
 
 
 def versioned(items):
-    return upstream(
-        items,
-        (
-            k
-            for k, v in items.items()
-            if v.get("output") and v["kind"] != "idea" and v.get("state") != "withdraw"
-        ),
-    )
+    return upstream(items, requirements.outputs(items))
 
 
-def check_delivery_build(items, key, build):
+def delivery_conflict(items, key, build):
     """An explicit order-only boundary also separates its downstream release line."""
     if not items[key].get("output"):
         return
@@ -73,17 +68,17 @@ def check_delivery_build(items, key, build):
         return {k for k in upstream(items, [target]) if items[k].get("after")}
 
     current = line(key)
-    for other, previous in items.items():
-        if (
-            other != key
-            and previous.get("output")
-            and previous.get("state") == "pass"
-            and line(other) == current
-        ):
-            require(
-                previous.get("build") == build,
-                f"交付物须与 {other} 同版。核实目标版本，独立发布线用 after 或分开登记",
-            )
+    for other in requirements.outputs(items):
+        previous = items[other]
+        if other != key and previous.get("state") == "pass" and line(other) == current:
+            if previous.get("build") != build:
+                return other
+    return None
+
+
+def check_delivery_build(items, key, build):
+    other = delivery_conflict(items, key, build)
+    require(not other, f"交付物须与 {other} 同版。核实目标版本，独立发布线用 after 或分开登记")
 
 
 def check_files(items, row, files, derived=None):

@@ -60,5 +60,42 @@ def closing (localState : Local) (reread : Bool) (first second : Who)
     else if localState == .offline && offline && !sameVersion then .blocked
     else .reject)
 
+inductive Extra where
+  | none | plain | file | result
+inductive Scope where
+  | auto | only | apart
+  deriving DecidableEq
+
+-- Optional ideas cannot change the need to reassess an accepted result.
+def impact (output : Bool) (_ : Extra) (scope : Scope) (allowed reopen links : Bool) : Bool :=
+  allowed == (output || scope != .auto) && reopen == (allowed && scope != .apart) && links
+
+-- Binding at intake and binding an addition have the very same obligation.
+def parts (_late covered inspected completed : Bool) : Bool :=
+  completed == (covered && inspected)
+
+-- Neither disconnection nor the cause of an update can let the old version
+-- complete the new job. The next release must also be possible.
+def versions (_loss _done _bug ready newVersion review : Bool) : Bool :=
+  ready && newVersion && review
+
+inductive Route where
+  | pending | accepted | early | late | missing | missingLate
+  deriving DecidableEq
+
+inductive Receipt where
+  | unknown | done | absent
+  deriving DecidableEq
+
+-- A new submission supersedes the last response, never earlier confirmed builds.
+def reports (prior changed : Bool) (route : Route) (pending : Bool)
+    (last : Receipt) (current r1 r2 : Bool) : Bool :=
+  let expected := match route with
+    | .pending => Receipt.unknown
+    | .missing | .missingLate => .absent
+    | .accepted | .early | .late => .done
+  pending == (route == .pending) && last == expected && current &&
+    r1 == (prior || (!changed && expected == .done)) && r2 == (changed && expected == .done)
+
 end Records
 end Doctor

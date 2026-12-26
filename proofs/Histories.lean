@@ -53,51 +53,43 @@ def scopeStep (s : Scope) : ScopeOp → Option Scope
 
 def scope := trace scopeStep scopeView {}
 
--- A submitted request remains unconfirmed when the supporting report is withdrawn.
-inductive Phase where
-  | report | reading | ready | sent | unknown | offline | exists | absent
-  | verify | retry | checking | passed | closed
+-- Attach an optional prerequisite to the same release graph. A cancellation
+-- changes readiness but cannot turn a sent operation back into a fresh one.
+inductive Gate where
+  | report | reading | ready | removed | detached
   deriving DecidableEq
+structure Publication where
+  gate : Gate := .report
+  job : Graph.Node := ⟨.fresh, .live, false, false⟩
 inductive Publish where
-  | readReport | acceptedReport | submit | cancel | hold | resume | disconnected
-  | reconnect | found | notFound | detach | verify | acknowledge | repeatOp | close | noNews
-  deriving DecidableEq
+  | readReport | acceptedReport | cancel | detach | event (input : Graph.Input)
 
-def publishStep (s : Phase × Bool) (op : Publish) : Option (Phase × Bool) :=
-  if s.2 then (if op == .resume then some (s.1, false) else none)
-  else if op == .hold then some (s.1, true)
-  else
-    let advance := fun (required : Publish) (next : Phase) =>
-      if op == required then some (next, false) else none
-    match s.1 with
-    | .report => advance .readReport .reading
-    | .reading => advance .acceptedReport .ready
-    | .ready => advance .submit .sent
-    | .sent => advance .cancel .unknown
-    | .unknown =>
-      if op == .found then some (.exists, false)
-      else if op == .notFound then some (.absent, false)
-      else advance .disconnected .offline
-    | .offline => advance .reconnect .unknown
-    | .exists => advance .detach .verify
-    | .absent => advance .detach .retry
-    | .verify => advance .verify .checking
-    | .retry => advance .repeatOp .checking
-    | .checking => advance .acknowledge .passed
-    | .passed => advance .close .closed
-    | .closed => none
+def publishView (s : Publication) : Action × Nat :=
+  let v := Graph.visible s.job
+  if s.job.paused then (.pause, 0)
+  else if s.gate == .report then (.work, 1)
+  else if s.gate == .reading then (.inspect, 1)
+  else if s.gate == .removed && v.action != .inspect then (.review, 0)
+  else (v.action, if v.selected then 2 else 0)
 
-def publishView (s : Phase × Bool) : Action × Nat :=
-  if s.2 then (.pause, 0) else
-  match s.1 with
-  | .report => (.work, 1)
-  | .reading => (.inspect, 1)
-  | .ready | .verify | .retry => (.work, 2)
-  | .sent | .unknown | .checking => (.inspect, 2)
-  | .closed => (.deliver, 0)
-  | .offline | .exists | .absent | .passed => (.review, 0)
+def publishStep (s : Publication) : Publish → Option Publication
+  | .readReport =>
+    if s.gate == .report && !s.job.paused then some {s with gate := .reading} else none
+  | .acceptedReport =>
+    if s.gate == .reading && !s.job.paused then some {s with gate := .ready} else none
+  | .cancel =>
+    if s.gate != .ready || s.job.paused then none
+    else some ⟨.removed, {s.job with mark := Graph.parked s.job.mark, reviewed := false}⟩
+  | .detach =>
+    if s.gate == .removed && !s.job.paused && (publishView s).1 != .inspect then
+      some {s with gate := .detached}
+    else none
+  | .event input =>
+    let gated := s.gate == .report || s.gate == .reading || s.gate == .removed
+    if gated && (input == .submit || input == .repeatOp || input == .verify) then none
+    else (Graph.follow s.job input).map fun job => {s with job := job}
 
-def pending := trace publishStep publishView (.report, false)
+def pending := trace publishStep publishView {}
 
 -- Receipt identities are independent of byte equality. Approval steps are transparent.
 structure Chain where
@@ -203,32 +195,8 @@ theorem noSubstitute (s : Chain) (step : Nat) :
   change (if (s.busy && step == s.current && false) then _ else none) = none
   cases (s.busy && step == s.current) <;> rfl
 
-def waiting (s : Phase × Bool) := s.1 == .unknown || s.1 == .offline
-def noReceipt (op : Publish) := op != .found && op != .notFound
-def advance (s : Phase × Bool) (op : Publish) := (publishStep s op).getD s
-
-theorem waitOne (s : Phase × Bool) (op : Publish)
-    (h : waiting s = true) (u : noReceipt op = true) : waiting (advance s op) = true := by
-  rcases s with ⟨p, paused⟩
-  cases p <;> first | contradiction | cases paused <;> cases op <;> first | contradiction | rfl
-
-private theorem splitAnd {a b : Bool} (h : (a && b) = true) : a = true ∧ b = true := by
-  cases a <;> cases b <;> first | contradiction | exact ⟨rfl, rfl⟩
-
-theorem noRepeatUntilReceipt (steps : List Publish) (s : Phase × Bool)
-    (h : waiting s = true) (u : steps.all noReceipt = true) :
-    publishStep (steps.foldl advance s) .repeatOp = none := by
-  induction steps generalizing s with
-  | nil =>
-    rcases s with ⟨p, paused⟩
-    cases p <;> first | contradiction | cases paused <;> rfl
-  | cons head tail ih =>
-    have pair := splitAnd (List.all_cons.symm.trans u)
-    exact ih (advance s head) (waitOne s head h pair.left) pair.right
-
 end Histories
 
 #print axioms Histories.scopeOrder
 #print axioms Histories.noSubstitute
-#print axioms Histories.noRepeatUntilReceipt
 end Doctor

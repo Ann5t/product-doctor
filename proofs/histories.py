@@ -113,7 +113,9 @@ def scopes():
         if relation != "idea":
             add.update(origin="request", request=correction, affects=[], reason="independent")
         steps.extend([cancel, add] if reverse else [add, cancel])
-        steps.extend([attempt("font"), result("font"), result("pdf", "reopen")])
+        steps.extend(
+            [attempt("font"), result("font"), result("pdf", "reopen", request="restore PDF")]
+        )
         yield initial, steps, ids, encode, ""
 
 
@@ -122,77 +124,64 @@ def publications():
     initial = plan(*ids, ship=dict(output="result", needs=["report"]))
     correction = "Cancel report"
 
-    def encode(e, files):
-        if e["op"] == "try":
-            if e["id"] == "report":
-                return ".readReport"
-            if e.get("verify"):
-                return ".verify"
-            return ".repeatOp" if e["method"] == "resubmit" else ".submit"
-        if e["op"] == "pass":
-            return ".acceptedReport" if e["id"] == "report" else ".acknowledge"
-        if e["op"] == "progress":
-            return ".found" if e["effect"] == "done" else ".notFound"
-        return {
-            "pause": ".hold",
-            "resume": ".resume",
-            "withdraw": ".cancel",
-            "detach": ".detach",
-            "block": ".disconnected",
-            "reopen": ".reconnect",
-            "stalled": ".noNews",
-            "finish": ".close",
-        }[e["op"]]
+    from proofs.graph import command
 
-    for pause, offline, done in product(BITS, repeat=3):
+    def encode(e, files):
+        if e.get("id") == "report":
+            return {"try": ".readReport", "pass": ".acceptedReport", "withdraw": ".cancel"}[e["op"]]
+        if e["op"] == "detach":
+            return ".detach"
+        return ".event ." + command(e)
+
+    for pause, route, done in product(BITS, ("direct", "before", "after", "online"), BITS):
+        drop = result("report", "withdraw", request=correction)
+        block = result("ship", "block", resume="check service")
         detach = result("ship", "detach", parent="report")
         repeat = attempt("ship", method="resubmit")
-        verify = attempt("ship", method="read back", verify=True)
-        steps = [
-            attempt("report"),
-            result("report"),
-            attempt("ship"),
-            result("report", "withdraw", request=correction),
-            detach,
-            repeat,
-            result("ship", "stalled"),
-            result("ship"),
-        ]
+        steps = [attempt("report"), result("report"), attempt("ship")]
+        if route in ("after", "online"):
+            steps.extend([drop, detach, repeat, result("ship", "stalled"), result("ship")])
         if pause:
             steps.extend(
                 [dict(op="pause", evidence="hold"), repeat, dict(op="resume", evidence="resume")]
             )
-        if offline:
-            steps.extend(
-                [result("ship", "block", resume="check service"), result("ship", "reopen"), repeat]
+        if route != "online":
+            steps.append(block)
+            if route == "before":
+                steps.extend([drop, detach])
+            steps.extend([result("ship", "reopen"), repeat])
+        steps.append(
+            result(
+                "ship",
+                "progress",
+                effect="done" if done else "absent",
+                evidence="receipt found" if done else "request absent",
+            )
+        )
+        raw = initial["request"]
+        audit = [
+            dict(part=1, id="report", status="pass", seen="report accepted", build="r2"),
+            dict(part=2, id="ship", status="pass", seen="live release", build="r2"),
+        ]
+        if route != "direct":
+            steps.append(detach)
+            raw += "\n" + correction
+            audit[0] = dict(part=1, id="report", status="withdraw", seen="report removed")
+            audit.append(
+                dict(
+                    part=3,
+                    id="report",
+                    status="withdraw",
+                    seen="scope read back",
+                    shared="report cancelled",
+                )
             )
         steps.extend(
             [
-                result(
-                    "ship",
-                    "progress",
-                    effect="done" if done else "absent",
-                    evidence="receipt found" if done else "request absent",
-                ),
-                detach,
                 repeat,
-                verify,
+                attempt("ship", method="read back", verify=True),
                 result("ship"),
-                dict(
-                    op="finish",
-                    request=initial["request"] + "\n" + correction,
-                    audit=[
-                        dict(part=1, id="report", status="withdraw", seen="report removed"),
-                        dict(part=2, id="ship", status="pass", seen="live release", build="r2"),
-                        dict(
-                            part=3,
-                            id="report",
-                            status="withdraw",
-                            seen="scope read back",
-                            shared="report cancelled",
-                        ),
-                    ],
-                ),
+                dict(op="finish", request=raw, audit=audit),
             ]
         )
         yield initial, steps, ids, encode, ""
@@ -249,7 +238,7 @@ def retries():
         ("block", "pass", "sample", "progress"), BITS, BITS, BITS
     ):
         steps = [
-            attempt("scan"),
+            attempt("scan", mode="read"),
             result("scan", outcome, **({"resume": "online"} if outcome == "block" else {})),
         ]
         if outcome in ("block", "pass"):

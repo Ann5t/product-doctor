@@ -19,10 +19,11 @@ if __package__:
         check_view,
         decision,
         require,
-        resume_prior,
+        historical_verdict,
+        replay_prior,
+        upgrade,
         start,
         token,
-        update,
     )
 else:
     import lessons
@@ -35,10 +36,11 @@ else:
         check_view,
         decision,
         require,
-        resume_prior,
+        historical_verdict,
+        replay_prior,
+        upgrade,
         start,
         token,
-        update,
     )
 
 
@@ -67,6 +69,16 @@ def summary(name, rev, state, detail=False, *, registered=False):
         view["withdrawn"] = withdrawn
         if detail:
             view["original_goal"] = state["goal"]
+    if withdrawn:
+        view["pending_effects"] = [k for k in withdrawn if k in view["remaining"]]
+        view["withdrawn_effects"] = {
+            k: rows[k]["last_effect"]
+            for k in withdrawn
+            if k not in view["pending_effects"] and "last_effect" in rows[k]
+        }
+        view["withdrawn_applied"] = {
+            k: list(rows[k]["applied_builds"]) for k in withdrawn if rows[k].get("applied_builds")
+        }
     if registered and view["action"] == "inspect":
         view["reason"] = (
             "已登记回读。只核实已有结果，不重复原操作"
@@ -90,6 +102,10 @@ def summary(name, rev, state, detail=False, *, registered=False):
         if "verify_only" in row:
             view["verify_only"] = True
             view["verify_build"] = row["verify_only"]
+        if row.get("applied_builds"):
+            view["applied_builds"] = list(row["applied_builds"])
+        if "verified_prior" in row:
+            view["verified_prior"] = row["verified_prior"]
         versions = {
             key: state["items"][key]["build"]
             for key in row.get("needs", [])
@@ -97,6 +113,10 @@ def summary(name, rev, state, detail=False, *, registered=False):
         }
         if versions:
             view["needs_build"] = versions
+    if historical_verdict(state):
+        view["historical_complete"] = not (
+            view["remaining"] or state.get("attempt") or state.get("paused")
+        )
     if "brief" not in state:
         view["legacy"] = "旧版记录。继续同一委托前用 adopt 核对原约定"
     if "anchors" in state:
@@ -155,12 +175,22 @@ def common_dir(root):
     )
 
 
+def identity(folder):
+    """Renames of a worktree do not create a new Git database. Path reuse can."""
+    info = Path(folder).stat()
+    # Before Python 3.12 Windows exposed creation time as ctime. On Unix it can change.
+    birth = getattr(info, "st_birthtime_ns", info.st_ctime_ns if os.name == "nt" else 0)
+    return f"{info.st_dev}:{info.st_ino}:{birth}"
+
+
 def project_keys(root):
-    """Share one ledger per local repository. Never group independent clones by URL."""
+    """Use filesystem identity as well as location, never the remote repository URL."""
     local = normalized(root)
     if not (root / ".git").exists():
-        return [local]
-    key = "git:" + common_dir(root)
+        return [f"dir:{identity(root)}:{local}", local]
+    shared = common_dir(root)
+    legacy = "git:" + shared
+    key = f"repo:{identity(shared)}:{shared}"
     # v0.10 used absolute directories. Verify an old path still belongs to this repository
     # before accepting its rows. Stale worktree registrations can outlive their checkout.
     paths = {
@@ -169,7 +199,7 @@ def project_keys(root):
         if row.startswith("worktree ")
     }
     require(local in paths, "请核对所在工作树根目录")
-    return [key, local, *sorted(paths - {local})]
+    return [key, local, legacy, *sorted(paths - {local})]
 
 
 def stored_keys(db, keys, job):
@@ -182,8 +212,8 @@ def stored_keys(db, keys, job):
     )
     known = {}
     for project, name in rows:
-        if project not in keys[:2] and project not in known:
-            if not (Path(project) / ".git").exists() or "git:" + common_dir(project) != keys[0]:
+        if project not in keys[:3] and project not in known:
+            if not (Path(project) / ".git").exists() or "git:" + common_dir(project) != keys[2]:
                 continue
         known.setdefault(project, []).append(name)
     if job and len(known) > 1:
@@ -254,18 +284,22 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 previous, state = tasks.get((origin, name), (0, None))
                 require(number == previous + 1, "进度记录不连续，请先核实")
                 schema = entry.pop("schema", None)
-                require(schema in (None, 14), "记录版本较新，请更新 Product Doctor 后再接续")
+                require(schema in (None, 14, 15), "记录版本较新，请更新 Product Doctor 后再接续")
                 if not previous:
                     state = start(entry, legacy="brief" not in entry, replay=schema is None)
-                elif schema is None:
-                    require(state.get("prior_record"), "记录版本不连续，请核对历史")
-                    update(state, entry, historical="brief" not in state, replay=True)
+                elif schema != 15:
+                    require(not state.get("_current"), "记录版本不连续，请核对历史")
+                    replay_prior(state, entry, schema)
                 else:
-                    resume_prior(state)
+                    if not state.get("_current"):
+                        upgrade(state)
                     apply_checked(state, entry)
+                if schema == 15:
+                    state["_current"] = True
                 tasks[origin, name] = number, state
         for _, state in tasks.values():
-            resume_prior(state)
+            if not state.pop("_current", False):
+                upgrade(state)
 
         def view(origin, name, number, state):
             result = summary(
@@ -275,6 +309,8 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 detail=bool(job and not write),
                 registered=write and event.get("op") == "try",
             )
+            if origin != keys[0]:
+                result["legacy_project"] = "旧记录只按目录定位，接续前核对是否为原项目"
             location = locations.get((origin, name), origin)
             if location != local:
                 result["other_worktree"] = location
@@ -296,7 +332,7 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 rule = suggestion(state, event["id"], event["method"])
                 if rule:
                     event = dict(event, lesson=rule)
-            data = json.dumps(dict(event, schema=14), ensure_ascii=False)
+            data = json.dumps(dict(event, schema=15), ensure_ascii=False)
             if current:
                 apply_checked(state, event)
             else:
@@ -319,7 +355,9 @@ def after_delivery(root):
     """Git verification is independent. No changes to state, permissions or the Git receipt."""
     try:
         for row in ledger(root):
-            if row["action"] == "blocked":
+            if row.get("historical_complete"):
+                print(f"本地进度 {row['job']} · 仅有旧版结论，接续时复核。", file=sys.stderr)
+            elif row["action"] == "blocked":
                 print(
                     f"本地进度 {row['job']} · 受阻 · 仍有 {len(row['remaining'])} 项未验。"
                     "本次回执不代表全部完成，按原约定核对恢复条件。",

@@ -45,7 +45,13 @@ THEOREMS = (
     "sameVersionRequired",
     "Histories.scopeOrder",
     "Histories.noSubstitute",
-    "Histories.noRepeatUntilReceipt",
+    "Graph.noRepeatUntilReceipt",
+    "Graph.noUnresolvedDelivery",
+    "Operations.noResubmit",
+    "Operations.readOnly",
+    "checked_operations",
+    "checked_reachability",
+    "Graph.commandCoverage",
 )
 # Missing input families and silently reduced coverage cannot refresh the packaging record.
 COVERAGE = {
@@ -53,19 +59,29 @@ COVERAGE = {
     "trial": 64,
     "closing": 42,
     "scope": 18,
-    "pending": 8,
+    "pending": 16,
+    "graph": 52,
+    "impact": 24,
+    "parts": 8,
+    "versions": 8,
+    "reports": 18,
     "copies": 4,
     "retry": 32,
     "late": 2,
 }
 INPUTS = (
     "scripts/policy.py",
+    "scripts/operations.py",
     "scripts/requirements.py",
     "scripts/acceptance.py",
     "scripts/artifacts.py",
     "scripts/progress.py",
     "proofs/check.py",
     "proofs/Policy.lean",
+    "proofs/Operations.lean",
+    "proofs/Graph.lean",
+    "proofs/graph.py",
+    "proofs/changes.py",
     "proofs/Records.lean",
     "proofs/records.py",
     "proofs/Histories.lean",
@@ -118,6 +134,53 @@ def check_projection(progress, answer, *, paused, pending, ready, stalled, revie
         raise ValueError(f"CLI reported {view['action']} for {state}, rule returned {answer}")
 
 
+def operation_certificate(ops):
+    """Render the total production table. Lean's two inductive types close both domains."""
+    rows = ["namespace Operations", "def actual : Phase → Signal → Option Phase"]
+    for phase, signal in itertools.product(ops.Phase, ops.Signal):
+        result = ops.transition(phase, signal)
+        if result is not None and not isinstance(result, ops.Phase):
+            raise ValueError("invalid operation state")
+        answer = f"some .{result.name}" if result else "none"
+        rows.append(f"  | .{phase.name}, .{signal.name} => {answer}")
+    rows.extend(
+        [
+            "end Operations",
+            "theorem checked_operations (p : Operations.Phase) (s : Operations.Signal) :",
+            "    Operations.actual p s = Operations.rule p s := by",
+            "  cases p <;> cases s <;> rfl",
+            "#print axioms checked_operations",
+        ]
+    )
+    return rows
+
+
+def graph_certificate(progress, lines):
+    from proofs.graph import explore
+
+    nodes, checks = [], []
+    witnesses, sizes = {}, set()
+    for node, view, edges, path in explore(progress, OPS):
+        witnesses[f"checked_graph_{len(nodes)}"] = " -> ".join(("start", *path))
+        sizes.add(len(edges))
+        nodes.append(node)
+        checks.append(f"Graph.check {node} {view} [" + ", ".join(edges) + "]")
+    if len(sizes) != 1:
+        raise ValueError("command coverage differs across graph states")
+    if len(nodes) != len(set(nodes)):
+        raise ValueError("duplicate graph states")
+    lines.extend(
+        [
+            "def visited : List Graph.Node := [" + ", ".join(nodes) + "]",
+            "theorem checked_reachability (m : Graph.Mark) (p : Graph.Place) (a r : Bool) :",
+            "    visited.contains ⟨m, p, a, r⟩ = Graph.inScope ⟨m, p, a, r⟩ := by",
+            "  cases m <;> cases p <;> cases a <;> cases r <;> rfl",
+            "#print axioms checked_reachability",
+        ]
+    )
+    return checks, witnesses, sizes.pop()
+
+
 def certificate(acceptance, progress):
     """Materialize complete finite graphs, then prove agreement by cases inside Lean."""
     from proofs.records import clauses
@@ -125,11 +188,19 @@ def certificate(acceptance, progress):
     policy = acceptance.policy
     source = "\n".join(
         (ROOT / "proofs" / name).read_text(encoding="utf-8")
-        for name in ("Policy.lean", "Records.lean", "Histories.lean")
+        for name in (
+            "Policy.lean",
+            "Operations.lean",
+            "Graph.lean",
+            "Records.lean",
+            "Histories.lean",
+        )
     )
     lines = [source, "namespace Doctor", "set_option maxHeartbeats 2000000"]
     count = 0
     public = {k for k, v in vars(policy).items() if not k.startswith("_") and callable(v)}
+    if tuple(policy.OPS) != OPS:
+        raise ValueError("command coverage changed: update Lean and the graph inputs")
     if public != RULES.keys():
         raise ValueError("every public decision needs a contract")
     for name, signature in RULES.items():
@@ -163,8 +234,10 @@ def certificate(acceptance, progress):
             ]
         )
 
+    lines.extend(operation_certificate(acceptance.operations))
     totals = {}
-    for label, rows in clauses(acceptance, progress):
+    graph, witnesses, width = graph_certificate(progress, lines)
+    for label, rows in itertools.chain(clauses(acceptance, progress), [("graph", graph)]):
         if label in totals or len(set(rows)) != len(rows):
             raise ValueError(f"duplicate comparisons in {label}")
         totals[label] = len(rows)
@@ -175,7 +248,7 @@ def certificate(acceptance, progress):
     if totals != COVERAGE:
         raise ValueError(f"comparison coverage changed: {totals}")
     lines.append("end Doctor")
-    return "\n".join(lines) + "\n", count, totals
+    return "\n".join(lines) + "\n", count, totals, witnesses, width
 
 
 def main():
@@ -200,7 +273,7 @@ def main():
         ):
             sys.exit("unexpected decision module")
         try:
-            source, count, totals = certificate(acceptance, progress)
+            source, count, totals, witnesses, width = certificate(acceptance, progress)
         except (ValueError, acceptance.Stop) as exc:
             sys.exit(f"Decision wiring failed: {exc}")
     try:
@@ -228,12 +301,24 @@ def main():
         details = [
             line for line in output.splitlines() if "does not depend on any axioms" not in line
         ]
-        sys.exit("Verification failed: " + ", ".join(absent[:5]) + "\n" + "\n".join(details)[:1500])
+        first = next((witnesses[k] for k in absent if k in witnesses), None)
+        hint = f"\nFirst failing release state via {first}" if first else ""
+        sys.exit(
+            "Verification failed: "
+            + ", ".join(absent[:5])
+            + hint
+            + "\n"
+            + "\n".join(details)[:1500]
+        )
     if fingerprint() != before:
         sys.exit("Sources changed during verification. Re-run before packaging.")
     if args.record:
         RECORD.write_text(before + "\n", encoding="ascii")
-    print(f"Lean verified {len(RULES)} rules on {count} inputs and {len(THEOREMS)} invariants.")
+    print(f"Lean verified {len(RULES)} rules on {count} inputs and {len(THEOREMS)} named checks.")
+    print(
+        f"Receipts: {len(acceptance.operations.Phase)} states x {len(acceptance.operations.Signal)} signals."
+    )
+    print(f"Reachable release graph: {totals['graph']} states x {width} inputs.")
     print("Record comparisons: " + ", ".join(f"{k}={v}" for k, v in totals.items()))
 
 
