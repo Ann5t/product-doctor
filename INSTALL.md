@@ -6,7 +6,7 @@
 
 连续开发的[进度检查](references/progress.md)使用 Python 3.9+ 标准库和 SQLite。Git 项目还需要支持 `git worktree list --porcelain -z` 的 Git。进度只保存在当前用户的 `$CODEX_HOME/product-doctor-state/`，与授权文件分开。更新不会导入旧会话，第一次接续旧项目时从原约定和现有交接核对。未安装 Python 时只能手动核对。
 
-同一 Git 仓库的工作树可找回任务，独立克隆互不共享。旧版记录可读。0.13 起，Codex 在登记和收尾时读取原始要求，进度库保存分段摘要与验收记录。直接调用进度脚本时请使用[新的输入格式](references/progress.md#先看原文)。日常使用无需安装 Lean。
+同一 Git 仓库的工作树可找回任务，独立克隆互不共享。旧版记录可读。0.14 起，登记时关联原文和验收项。文件记录包含文件名、内容摘要和位置摘要。直接调用进度脚本时，请先看[升级和接续](references/progress.md#升级和接续)。日常使用无需安装 Lean。
 
 ## 1. 安装一次
 

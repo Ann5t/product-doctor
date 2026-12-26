@@ -1,7 +1,6 @@
 """开放开发的本地验收记录。只读写判断所需的事实，不执行项目命令。"""
 
 import argparse
-import hashlib
 import json
 import os
 import sqlite3
@@ -12,13 +11,35 @@ from pathlib import Path
 
 if __package__:
     from . import lessons, requirements
+    from .artifacts import receipts
     from . import verified_push as vcs
-    from .acceptance import Stop, apply_checked, check_view, decision, require, start, token, update
+    from .acceptance import (
+        Stop,
+        apply_checked,
+        check_view,
+        decision,
+        require,
+        resume_prior,
+        start,
+        token,
+        update,
+    )
 else:
     import lessons
     import requirements
+    from artifacts import receipts
     import verified_push as vcs
-    from acceptance import Stop, apply_checked, check_view, decision, require, start, token, update
+    from acceptance import (
+        Stop,
+        apply_checked,
+        check_view,
+        decision,
+        require,
+        resume_prior,
+        start,
+        token,
+        update,
+    )
 
 
 def suggestion(state, key, method=""):
@@ -32,31 +53,26 @@ def suggestion(state, key, method=""):
     return next(iter(matched), None)
 
 
-def receipts(event, paths):
-    require(
-        isinstance(event, dict) and not {"files", "lesson"}.intersection(event),
-        "请用 --file 交由程序读取文件",
-    )
-    if not paths:
-        return event
-    require(event.get("op") in ("pass", "finish"), "--file 仅用于 pass 和 finish")
-    files = []
-    for path in paths:
-        path = Path(path)
-        require(
-            path.is_file() and not path.is_symlink() and path.stat().st_size, "需提供已核对的非空文件"
-        )
-        digest = hashlib.sha256()
-        with path.open("rb") as f:
-            for data in iter(lambda: f.read(1024 * 1024), b""):
-                digest.update(data)
-        files.append([path.name, digest.hexdigest()])
-    require(len(set(map(tuple, files))) == len(files), "同一文件只传一次")
-    return dict(event, files=sorted(files))
-
-
-def summary(name, rev, state, detail=False):
+def summary(name, rev, state, detail=False, *, registered=False):
     view = dict(job=name, rev=rev, goal=state["goal"], **decision(state))
+    rows = state["items"]
+    withdrawn = [key for key, row in rows.items() if row.get("state") == "withdraw"]
+    if withdrawn or any(r.get("origin") in ("request", "gap") for r in rows.values()):
+        active = [
+            row["accept"]
+            for key, row in rows.items()
+            if key not in withdrawn and row["kind"] != "idea" and row.get("origin") != "bug"
+        ]
+        view["goal"] = "、".join(active) or "原有事项均已撤回"
+        view["withdrawn"] = withdrawn
+        if detail:
+            view["original_goal"] = state["goal"]
+    if registered and view["action"] == "inspect":
+        view["reason"] = (
+            "已登记回读。只核实已有结果，不重复原操作"
+            if state["attempt"].get("verify")
+            else "已登记尝试。尚未执行时做一次，已发出时先查结果"
+        )
     if view["action"] in ("inspect", "work", "change"):
         candidate = (
             state["items"][view["next"]].get("lesson")
@@ -69,6 +85,11 @@ def summary(name, rev, state, detail=False):
         row = state["items"][view["next"]]
         if row.get("output"):
             view["output"] = row["output"]
+        if (state.get("attempt") or {}).get("interrupted"):
+            view["confirm_effect"] = True
+        if "verify_only" in row:
+            view["verify_only"] = True
+            view["verify_build"] = row["verify_only"]
         versions = {
             key: state["items"][key]["build"]
             for key in row.get("needs", [])
@@ -80,6 +101,16 @@ def summary(name, rev, state, detail=False):
         view["legacy"] = "旧版记录。继续同一委托前用 adopt 核对原约定"
     if "anchors" in state:
         view["request_parts"] = len(state["anchors"])
+        if "bindings" in state:
+            if detail or not state.get("review"):
+                view["bindings"] = state["bindings"]
+            missing = requirements.unbound(state)
+            if missing:
+                view["unbound_parts"] = missing
+                if view["action"] in ("work", "change", "review"):
+                    view["reason"] += f"。原文第 {missing[0]} 段尚未登记，先核对并用 add 补漏"
+        else:
+            view["legacy_bindings"] = "旧记录未预先关联原文。多段对应同一结果时先用 adopt 补录"
     elif state.get("review"):
         view["legacy_review"] = "旧版结论未逐段核对原文。接续时重读原始要求"
     if detail:
@@ -222,14 +253,28 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 entry = json.loads(data, object_pairs_hook=unique)
                 previous, state = tasks.get((origin, name), (0, None))
                 require(number == previous + 1, "进度记录不连续，请先核实")
-                if previous:
+                schema = entry.pop("schema", None)
+                require(schema in (None, 14), "记录版本较新，请更新 Product Doctor 后再接续")
+                if not previous:
+                    state = start(entry, legacy="brief" not in entry, replay=schema is None)
+                elif schema is None:
+                    require(state.get("prior_record"), "记录版本不连续，请核对历史")
                     update(state, entry, historical="brief" not in state, replay=True)
                 else:
-                    state = start(entry, legacy="brief" not in entry)
+                    resume_prior(state)
+                    apply_checked(state, entry)
                 tasks[origin, name] = number, state
+        for _, state in tasks.values():
+            resume_prior(state)
 
         def view(origin, name, number, state):
-            result = summary(name, number, state, detail=bool(job and not write))
+            result = summary(
+                name,
+                number,
+                state,
+                detail=bool(job and not write),
+                registered=write and event.get("op") == "try",
+            )
             location = locations.get((origin, name), origin)
             if location != local:
                 result["other_worktree"] = location
@@ -251,7 +296,7 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 rule = suggestion(state, event["id"], event["method"])
                 if rule:
                     event = dict(event, lesson=rule)
-            data = json.dumps(event, ensure_ascii=False)
+            data = json.dumps(dict(event, schema=14), ensure_ascii=False)
             if current:
                 apply_checked(state, event)
             else:

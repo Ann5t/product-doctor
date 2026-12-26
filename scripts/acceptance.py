@@ -4,9 +4,10 @@ import re
 import unicodedata
 
 if __package__:
-    from . import policy, requirements
+    from . import artifacts, policy, requirements
     from . import verified_push as vcs
 else:
+    import artifacts
     import policy
     import requirements
     import verified_push as vcs
@@ -82,8 +83,8 @@ def order(items, first=None):
     return result
 
 
-def start(plan, *, legacy=False):
-    fields(plan, "goal source" if legacy else "goal source brief", "items anchors")
+def start(plan, *, legacy=False, replay=False):
+    fields(plan, "goal source" if legacy else "goal source brief", "items anchors bindings")
     words(plan["goal"])
     words(plan["source"])
     items = plan.get("items", {})
@@ -115,7 +116,12 @@ def start(plan, *, legacy=False):
         token(key)
         validate_item(item)
     order(items)
-    return dict(plan, items=items)
+    state = dict(plan, items=items)
+    if replay:
+        state["prior_record"] = True
+    if not replay and "anchors" in plan:
+        state["bindings"] = requirements.initial(items, plan["anchors"], plan.get("bindings"))
+    return state
 
 
 def protected(items, first):
@@ -172,8 +178,15 @@ def decision(state):
         "deliver": "承诺已经核验，不追加可选工作",
         "blocked": "尚有受阻项，保留恢复条件并交付能用的部分",
     }
+    if action == "inspect" and attempt.get("interrupted"):
+        reason["inspect"] = (
+            "前置或范围已变。先回读原操作。用 progress 和 effect 记录 done（已生效）"
+            "或 absent（确定未生效）。无法判断用 block，不能重发"
+        )
     if action == "work":
         reason["work"] = "现在交付会缺少 " + items[selected]["accept"]
+        if "verify_only" in items[selected]:
+            reason["work"] = "原操作已经生效。只核实现有结果，try 加 verify:true，不能重复执行"
     return dict(
         action=action,
         reason=reason[action],
@@ -215,7 +228,8 @@ def add(state, event, historical):
             and items[parent].get("state") != "withdraw",
             "缺陷应关联到受影响的承诺",
         )
-        invalidate(items, parent, event["source"])
+        # Reporting a regression does not by itself establish a new build.
+        invalidate(items, parent, event["source"], keep_trials=True)
         items[parent].setdefault("needs", []).append(key)
     elif origin != "idea" and not historical:
         outputs = [k for k, v in items.items() if v.get("output") and v.get("state") != "withdraw"]
@@ -247,7 +261,7 @@ def add(state, event, historical):
     order(items)
 
 
-def invalidate(items, key, evidence, *, explicit=False):
+def invalidate(items, key, evidence, *, explicit=False, keep_trials=False):
     """Invalidate accepted results, never erase an unrelated environmental blocker."""
     pending = [key]
     seen = set()
@@ -257,9 +271,25 @@ def invalidate(items, key, evidence, *, explicit=False):
             continue
         seen.add(current)
         row = items[current]
+        sleeping = "auto" in row and not (explicit and current == key)
+        if sleeping and row["auto"][0] != "block":
+            row["auto"] = ("open", evidence)
         if row.get("state") not in ("block", "withdraw") or (explicit and current == key):
-            for name in ("sample", "resume", "build", "files", "applied", "skip", "lesson", "auto"):
+            for name in (
+                "sample",
+                "resume",
+                "build",
+                "files",
+                "derived",
+                "applied",
+                "skip",
+                "lesson",
+                "auto",
+            ):
                 row.pop(name, None)
+            if not keep_trials:
+                row.pop("tried", None)
+                row.pop("observed", None)
             row.update(state="open", evidence=evidence)
         pending.extend(k for k, v in items.items() if current in v.get("needs", []))
 
@@ -269,7 +299,11 @@ def change_scope(state, key, proof, withdraw):
     invalidate(items, key, proof, explicit=True)
     if withdraw:
         items[key]["state"] = "withdraw"
-    # Only defects owned solely by cancelled work disappear. Keep shared fixes.
+
+
+def prior_defects(state, proof):
+    """Replay pre-0.14 decisions without reinterpreting a later recorded operation."""
+    items = state["items"]
     changed = True
     while changed:
         changed = False
@@ -293,19 +327,107 @@ def change_scope(state, key, proof, withdraw):
                 changed = True
 
 
-def versioned(items):
-    pending = [k for k, v in items.items() if v.get("output") and v.get("state") != "withdraw"]
-    result = set()
+def required_defects(items):
+    """Only live commitments can keep repairs alive. Explicit cancellations are barriers."""
+    pending = [
+        k
+        for k, row in items.items()
+        if row["kind"] != "idea" and row.get("origin") != "bug" and row.get("state") != "withdraw"
+    ]
+    live = set()
     while pending:
         key = pending.pop()
-        if key not in result:
-            result.add(key)
-            pending.extend(items[key].get("needs", []))
-    return result
+        row = items[key]
+        if key in live or (row.get("state") == "withdraw" and "auto" not in row):
+            continue
+        live.add(key)
+        pending.extend(row.get("needs", []))
+    return {key for key in live if items[key].get("origin") == "bug"}
 
 
-def begin(state, e, pick, historical):
-    fields(e, "op id method why yes no", "build full instead lesson change")
+def reconcile_defects(state):
+    items = state["items"]
+    required = required_defects(items)
+    for key, row in items.items():
+        if row.get("origin") != "bug":
+            continue
+        if key not in required and row.get("state") != "withdraw":
+            row["auto"] = (row.get("state", "open"), row.get("evidence"))
+            row.update(state="withdraw", evidence="关联事项均已撤回")
+            if state.get("first") == key:
+                state.pop("first")
+        elif key in required and "auto" in row:
+            row["state"], row["evidence"] = row.pop("auto")
+            if row["state"] == "open":
+                invalidate(items, key, row["evidence"])
+
+
+def recheck_inputs(items):
+    # A new delivery can make a formerly unversioned prerequisite material.
+    for key in artifacts.versioned(items):
+        if items[key].get("state") == "pass" and not items[key].get("build"):
+            invalidate(items, key, "新增交付依赖此项，请按实际构建重新核实")
+
+
+def protect_attempt(state, *, replay):
+    """Invalidating a prerequisite cannot undo a request that may have reached its target."""
+    attempt = state.get("attempt")
+    if not attempt:
+        return
+    items = state["items"]
+    row = items[attempt["id"]]
+    cancelled = row.get("state") == "withdraw"
+    changed = any(items[k].get("state") != "pass" for k in row.get("needs", []))
+    if not (cancelled or changed):
+        return
+    original = dict(attempt, interrupted=True)
+    if cancelled or replay:
+        row["pending"] = original
+        state.pop("attempt")
+    else:
+        state["attempt"] = original
+
+
+def recover_attempt(state):
+    if state.get("attempt"):
+        return
+    for row in state["items"].values():
+        if "pending" in row and row.get("state") not in ("withdraw", "block"):
+            state["attempt"] = row.pop("pending")
+            state.pop("review", None)
+            return
+
+
+def resume_prior(state):
+    """Reassess the last old snapshot once, without changing historical revisions."""
+    if not state.pop("prior_record", False) or "brief" not in state:
+        return
+    if isinstance(state.get("review"), str):
+        # Earlier completed jobs had no source map or build requirement. Preserve the
+        # historical verdict and its warning. A new review must meet today's rules.
+        return
+    items = state["items"]
+    status = {k: r.get("state") for k, r in items.items()}
+    reconcile_defects(state)
+    recheck_inputs(items)
+    for key in order(items):
+        row = items[key]
+        if row.get("state") != "pass" or not row.get("output"):
+            continue
+        try:
+            artifacts.check_delivery_build(items, key, row.get("build"))
+            if row.get("files"):
+                artifacts.check_files(items, row, row["files"])
+        except Stop as exc:
+            invalidate(items, key, "旧记录需要重新核实。" + str(exc))
+    protect_attempt(state, replay=False)
+    recover_attempt(state)
+    if any(row.get("state") != status[k] for k, row in items.items()):
+        state.pop("review", None)
+
+
+def begin(state, e, pick, historical, *, replay=False):
+    fields(e, "op id method why yes no", "build full instead lesson change verify")
     words(e["why"])
     key = token(e["id"])
     if not historical and key != pick["next"]:
@@ -325,10 +447,26 @@ def begin(state, e, pick, historical):
     full = e.get("full", False)
     require(type(full) is bool, "full 只能是布尔值")
     build = version(e)
+    if replay:
+        item.pop("pending", None)
+    else:
+        require(
+            e.get("verify", False) is ("verify_only" in item),
+            "已生效的操作只能回读核实，请在 try 加 verify:true。其他尝试不填写 verify",
+        )
+        if "verify_only" in item:
+            require(build == item["verify_only"], "先核实原操作实际生效的版本")
+            require(
+                signature(e["method"]) != item.get("submitted_method"),
+                "请用独立回读方法核实已有结果，不要重复原操作",
+            )
     if not historical:
-        required = key in versioned(state["items"])
+        required = key in artifacts.versioned(state["items"])
         require(not required or build, "交付物和对应的验收项需用 build 标明实际版本")
-        for parent in item.get("needs", []):
+        if not replay:
+            artifacts.check_delivery_build(state["items"], key, build)
+        needs = item.get("needs", [])
+        for parent in needs if replay else sorted(artifacts.upstream(state["items"], needs)):
             row = state["items"][parent]
             require(
                 compatible(row, build, required),
@@ -382,9 +520,10 @@ def compatible(parent, build, required):
     )
 
 
-def incompatible(items, row, build):
-    # Legacy tasks did not require build labels. Respect those that were recorded.
-    return any(not compatible(items[key], build, False) for key in row.get("needs", []))
+def incompatible(items, row, build, *, strict=False, required=False):
+    needs = row.get("needs", [])
+    parents = artifacts.upstream(items, needs) if strict else needs
+    return any(not compatible(items[key], build, required) for key in parents)
 
 
 def apply_checked(state, event):
@@ -395,15 +534,24 @@ def apply_checked(state, event):
         if row["kind"] != "idea"
     }
     reviewed = state.get("review")
+    pending = state.get("attempt")
     original = tuple(state.get("anchors", []))
     update(state, event)
     op = event["op"]
-    if original:
+    if pending and op == "withdraw":
+        key = pending["id"]
+        row = state["items"][key]
+        saved = row.get("pending") if row.get("state") == "withdraw" else state.get("attempt")
+        require(
+            saved and all(saved.get(k) == v for k, v in pending.items()),
+            "未确认的操作丢失，变更未保存。请先核实实际结果",
+        )
+    if original and not (op == "adopt" and "prior" in event):
         requirements.match(original, state.get("anchors", []))
     rows = state["items"]
     if op == "add" and event["origin"] != "idea":
         before[event["id"]] = event["item"]["accept"], None
-    if op == "adopt":
+    if op == "adopt" and "brief" in event:
         before.update({key: (v, None) for key, v in event["brief"].items() if key not in before})
     for key, (accept, resume) in before.items():
         row = rows.get(key)
@@ -431,7 +579,7 @@ def check_view(state, result):
     """Validate the public answer against raw commitments, including read-only recovery."""
     rows = state["items"]
     if isinstance(state.get("review"), list):
-        requirements.verify(rows, state.get("anchors"), state["review"])
+        requirements.verify(rows, state.get("anchors"), state["review"], state.get("bindings"))
     for key, accept in state.get("brief", {}).items():
         row = rows.get(key)
         require(
@@ -439,6 +587,15 @@ def check_view(state, result):
             f"进度与原承诺 {key} 不符，请核对历史记录",
         )
     outstanding = set()
+    strict = "bindings" in state
+    versioned_keys = artifacts.versioned(rows) if strict else set()
+    if strict:
+        active = {
+            k
+            for k, row in rows.items()
+            if row.get("origin") == "bug" and row.get("state") != "withdraw"
+        }
+        require(active == required_defects(rows), "修复范围与有效承诺不符，请核对撤回和依赖")
     for key, row in rows.items():
         if row["kind"] == "idea" or row.get("state") == "withdraw":
             continue
@@ -448,9 +605,16 @@ def check_view(state, result):
         if "brief" not in state:
             continue  # Old records undergo the version check when adopted.
         require(
-            not incompatible(rows, row, row.get("build")),
+            not incompatible(
+                rows, row, row.get("build"), strict=strict, required=key in versioned_keys
+            )
+            and (key not in versioned_keys or row.get("build")),
             f"{key} 的前置验收已失效，请核对该项的版本和历史记录",
         )
+        if strict:
+            artifacts.check_delivery_build(rows, key, row.get("build"))
+        if strict and row.get("files"):
+            artifacts.check_files(rows, row, row["files"], row.get("derived"))
         require(
             row.get("output") != "file" or (row.get("build") and row.get("files")),
             f"{key} 缺少交付文件或版本，请核对历史记录",
@@ -486,6 +650,20 @@ def update(state, e, *, historical=False, replay=False):
         state["paused"] = e["evidence"] if op == "pause" else ""
         return
     attempt = state.get("attempt")
+    if op == "adopt" and "bindings" in e:
+        fields(e, "op bindings anchors prior")
+        require(
+            "brief" in state and "bindings" not in state, "仅在旧任务首次接续时补录原文对应关系"
+        )
+        requirements.match(state.get("anchors", []), e["prior"])
+        state["bindings"] = requirements.initial(items, e["anchors"], e["bindings"])
+        state["anchors"] = e["anchors"]
+        reconcile_defects(state)
+        recheck_inputs(items)
+        protect_attempt(state, replay=False)
+        recover_attempt(state)
+        state.pop("review", None)
+        return
     if op == "adopt":
         fields(e, "op brief", "affects reason")
         impact = {k: e[k] for k in ("affects", "reason") if k in e}
@@ -546,21 +724,18 @@ def update(state, e, *, historical=False, replay=False):
         else:
             fields(e, "op anchors audit", "files")
             requirements.match(state.get("anchors", []), e["anchors"])
-            requirements.verify(items, e["anchors"], e["audit"])
+            if not replay:
+                if "anchors" in state:
+                    require(
+                        state["anchors"] == e["anchors"],
+                        "原文增加了段落。请先用 add 补录漏项和完整原文，或登记后续变更",
+                    )
+                if "bindings" not in state:
+                    state["bindings"] = requirements.initial(items, e["anchors"])
+            requirements.verify(items, e["anchors"], e["audit"], state.get("bindings"))
             review = e["audit"]
-        expected = [
-            list(x)
-            for x in sorted(
-                {
-                    tuple(f)
-                    for row in items.values()
-                    if row.get("state") == "pass"
-                    for f in row.get("files", [])
-                }
-            )
-        ]
         require(
-            sorted(e.get("files", [])) == expected,
+            artifacts.final_files(items, e.get("files", [])),
             "最终文件与验收时不一致。按原清单用 --file 核对用户能拿到的每一份文件",
         )
         if "anchors" in e:
@@ -568,19 +743,28 @@ def update(state, e, *, historical=False, replay=False):
         state["review"] = review
         return
     if op == "try":
-        begin(state, e, pick, historical)
+        begin(state, e, pick, historical, replay=replay)
         return
-    if op == "withdraw" or (op == "add" and e.get("origin") == "request"):
-        if not replay or "anchors" in state or "anchors" in e:
+    change = None
+    if not replay and op in ("add", "withdraw") and e.get("origin") != "idea":
+        if "bindings" not in state and "anchors" in state:
+            state["bindings"] = requirements.initial(items, state["anchors"])
+        if "bindings" in state:
+            change = e
+            e = {k: v for k, v in e.items() if k not in ("part", "anchors", "restates")}
+        elif op == "withdraw" or e.get("origin") == "request":
+            raise Stop("旧记录缺少原文。请先用 adopt 提供 request 和 bindings")
+    elif op == "withdraw" or (op == "add" and e.get("origin") == "request"):
+        if "anchors" in state or "anchors" in e:
             e = dict(e)
             changes = e.pop("anchors", None)
             require(changes, "请提供这次变更的原始要求")
             # One instruction can both withdraw a promise and add a replacement.
             # Re-reading the same change (or the full updated source) is idempotent.
             current = state.get("anchors", [])
-            if changes[:len(current)] == current:
+            if changes[: len(current)] == current:
                 state["anchors"] = changes
-            elif current[-len(changes):] != changes:
+            elif current[-len(changes) :] != changes:
                 state["anchors"] = current + changes
     if op == "add":
         add(state, e, historical)
@@ -591,7 +775,9 @@ def update(state, e, *, historical=False, replay=False):
         require(key in items and items[key]["kind"] != "idea", "不是已约定的事项")
         row = items[key]
         extra = {"block": " resume", "detach": " parent"}.get(op, "")
-        fields(e, "op id evidence" + extra, "files applied skip" if op == "pass" else "")
+        options = {"pass": "files applied skip derived", "progress": "effect"}
+        fields(e, "op id evidence" + extra, options.get(op, ""))
+        require("derived" not in e or e.get("files"), "derived 仅随实际生成的文件使用")
         proof = e["evidence"]
         words(proof)
         if op == "first":
@@ -603,12 +789,11 @@ def update(state, e, *, historical=False, replay=False):
                     row.get("state") in ("pass", "block", "withdraw"), "仅重开已验、受阻或撤回事项"
                 )
             change_scope(state, key, proof, op == "withdraw")
-            if attempt:
-                active = items[attempt["id"]]
-                if active.get("state") == "withdraw" or any(
-                    items[parent].get("state") != "pass" for parent in active.get("needs", [])
-                ):
-                    state.pop("attempt")
+            if replay:
+                prior_defects(state, proof)
+            else:
+                reconcile_defects(state)
+            protect_attempt(state, replay=replay)
         elif op == "detach":
             parent = token(e["parent"])
             require(
@@ -623,13 +808,31 @@ def update(state, e, *, historical=False, replay=False):
                 key in pick["remaining"] and (not attempt or attempt["id"] == key),
                 "先核对当前尝试或已验收结果",
             )
+            if attempt and attempt.get("interrupted"):
+                row["pending"] = attempt
             state.pop("attempt", None)
             row.pop("sample", None)
             row.update(state=op, evidence=proof, resume=e["resume"])
         else:
             require(attempt and attempt["id"] == key, "缺少对应的尝试，先查当前进度")
+            if attempt.get("interrupted"):
+                require(
+                    op == "progress" and e.get("effect") in ("done", "absent"),
+                    "先核实原操作，progress 须说明 effect 是 done 还是 absent。无法判断用 block",
+                )
+                if e["effect"] == "done":
+                    row["verify_only"] = version(attempt)
+                    row["submitted_method"] = signature(attempt["method"])
+            else:
+                require("effect" not in e, "只有中断后核实原操作时填写 effect")
+            # A new build or a full run can truthfully produce the same observation.
+            observed = [
+                signature(proof, legacy=historical),
+                version(attempt),
+                attempt.get("full", False),
+            ]
             require(
-                historical or op == "stalled" or signature(proof) not in row.get("observed", []),
+                historical or op == "stalled" or observed not in row.get("observed", []),
                 "不要把旧证据重复当作进展，无变化请记录 stalled",
             )
             row.pop("sample", None)
@@ -640,8 +843,18 @@ def update(state, e, *, historical=False, replay=False):
                 )
                 row["sample"] = version(attempt)
             if op == "pass":
+                row.pop("verify_only", None)
+                row.pop("submitted_method", None)
                 require(
-                    historical or not incompatible(items, row, version(attempt)),
+                    historical
+                    or not incompatible(
+                        items,
+                        row,
+                        version(attempt),
+                        strict=not replay,
+                        required=not replay
+                        and (bool(e.get("files")) or key in artifacts.versioned(items)),
+                    ),
                     "旧尝试与前置验收不符，先记录实际结果，再按同版复验",
                 )
                 answers = {"applied", "skip"}.intersection(e)
@@ -666,19 +879,29 @@ def update(state, e, *, historical=False, replay=False):
                     require(e.get("files"), "文件交付必须通过 --file 读取实际验收文件")
                 if "files" in e:
                     require(version(attempt), "请标出实际验收版本")
-                    for dep in row.get("needs", []):
-                        earlier = dict(items[dep].get("files", []))
-                        require(
-                            all(earlier.get(name, digest) == digest for name, digest in e["files"]),
-                            "同版同名文件内容不同，请核实用户下载的实际文件",
-                        )
+                    if not replay:
+                        artifacts.check_files(items, row, e["files"], e.get("derived"))
+                    if "derived" in e:
+                        row["derived"] = e["derived"]
                     row["files"] = e["files"]
                     row["output"] = "file"
+                    if not replay:
+                        artifacts.check_delivery_build(items, key, version(attempt))
                 if version(attempt):
                     row["build"] = version(attempt)
-            row.setdefault("observed", []).append(signature(proof, legacy=historical))
+            row.setdefault("observed", []).append(observed)
             row.update(state=op, evidence=proof)
             state.pop("attempt")
+    if not replay:
+        if op in ("add", "detach"):
+            reconcile_defects(state)
+        if op in ("add", "reopen", "detach", "withdraw"):
+            recheck_inputs(items)
+        recover_attempt(state)
+    if change:
+        requirements.change(state, change)
+    elif not replay and op not in ("add", "withdraw"):
+        state.pop("change", None)
     if op in ("pass", "withdraw") and state.get("first") == e["id"]:
         state.pop("first")
     state.pop("review", None)

@@ -39,16 +39,37 @@ RULES = {
     "defer": "stalled urgent",
     "scale": "full versioned sample_matches",
 }
-THEOREMS = ("noEarlyDelivery", "noWorkWhilePaused", "sameVersionRequired")
+THEOREMS = (
+    "noEarlyDelivery",
+    "noWorkWhilePaused",
+    "sameVersionRequired",
+    "Histories.scopeOrder",
+    "Histories.noSubstitute",
+    "Histories.noRepeatUntilReceipt",
+)
+# Missing input families and silently reduced coverage cannot refresh the packaging record.
+COVERAGE = {
+    "view": 378,
+    "trial": 64,
+    "closing": 42,
+    "scope": 18,
+    "pending": 8,
+    "copies": 4,
+    "retry": 32,
+    "late": 2,
+}
 INPUTS = (
     "scripts/policy.py",
     "scripts/requirements.py",
     "scripts/acceptance.py",
+    "scripts/artifacts.py",
     "scripts/progress.py",
     "proofs/check.py",
     "proofs/Policy.lean",
     "proofs/Records.lean",
     "proofs/records.py",
+    "proofs/Histories.lean",
+    "proofs/histories.py",
 )
 RECORD = ROOT / "proofs/checked.sha256"
 
@@ -104,7 +125,7 @@ def certificate(acceptance, progress):
     policy = acceptance.policy
     source = "\n".join(
         (ROOT / "proofs" / name).read_text(encoding="utf-8")
-        for name in ("Policy.lean", "Records.lean")
+        for name in ("Policy.lean", "Records.lean", "Histories.lean")
     )
     lines = [source, "namespace Doctor", "set_option maxHeartbeats 2000000"]
     count = 0
@@ -144,11 +165,15 @@ def certificate(acceptance, progress):
 
     totals = {}
     for label, rows in clauses(acceptance, progress):
+        if label in totals or len(set(rows)) != len(rows):
+            raise ValueError(f"duplicate comparisons in {label}")
         totals[label] = len(rows)
         for i, clause in enumerate(rows):
             name = f"checked_{label}_{i}"
             lines.append(f"theorem {name} : {clause} = true := by rfl")
             lines.append(f"#print axioms {name}")
+    if totals != COVERAGE:
+        raise ValueError(f"comparison coverage changed: {totals}")
     lines.append("end Doctor")
     return "\n".join(lines) + "\n", count, totals
 
@@ -191,9 +216,7 @@ def main():
         sys.exit(f"Lean did not run: {exc}")
     output = result.stdout + result.stderr
     expected = [*THEOREMS, *("checked_" + k for k in RULES)]
-    for label in ("view", "trial", "closing"):
-        if not totals.get(label):
-            sys.exit("Missing comparisons: " + label)
+    for label in COVERAGE:
         expected.extend(f"checked_{label}_{i}" for i in range(totals[label]))
     confirmed = set(output.splitlines())
     absent = [

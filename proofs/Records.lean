@@ -45,19 +45,19 @@ def trial (needs urgent explained sameBuild full sameSample allowed : Bool) : Bo
 inductive Local where
   | omitted | offline | installed
   deriving DecidableEq
-inductive Claim where
-  | missing | offline | oldBuild | installed
+inductive Who where
+  | missing | release | device
   deriving DecidableEq
 inductive Result where
   | reject | blocked | deliver
   deriving DecidableEq
 
--- The source always requires both publication and local use. The closing input
--- can omit the second clause, omit an observation, or name the wrong build.
-def closing (localState : Local) (reread : Bool) (claim : Claim) (result : Result) : Bool :=
-  result == (if !reread then .reject
-    else if localState == .installed && claim == .installed then .deliver
-    else if localState == .offline && claim == .offline then .blocked
+-- Derive the required assignment from the two original commitments, not the audit.
+def closing (localState : Local) (reread : Bool) (first second : Who)
+    (offline sameVersion extra : Bool) (result : Result) : Bool :=
+  result == (if !reread || first != .release || second != .device || extra then .reject
+    else if localState == .installed && !offline && sameVersion then .deliver
+    else if localState == .offline && offline && !sameVersion then .blocked
     else .reject)
 
 end Records

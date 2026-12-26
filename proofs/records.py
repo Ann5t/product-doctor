@@ -60,12 +60,12 @@ def views(progress):
             )
 
 
-def attempt(key, build="r2", **extra):
+def attempt(key, build="r2", method="compare", **extra):
     return dict(
         op="try",
         id=key,
         build=build,
-        method="compare",
+        method=method,
         why="handoff",
         yes="accept",
         no="repair",
@@ -109,17 +109,17 @@ def closings(progress):
         cases = product(
             ("omitted", "offline", "installed"),
             BITS,
-            ("missing", "oldBuild", "offline", "installed"),
+            ("missing", "oldBuild", "offline", "installed", "reused", "swapped", "extra"),
         )
         for index, (local, reread, claim) in enumerate(cases):
             job = f"review{index}"
             brief = {"release": "release"}
             if local != "omitted":
-                brief["local"] = "local"
+                brief["device"] = "device"
             plan = dict(goal="release", source="fixture", request=request, brief=brief)
             revision = progress.ledger(app, job, 0, plan)["rev"]
             for key in brief:
-                if key == "local" and local == "offline":
+                if key == "device" and local == "offline":
                     events = [dict(op="block", id=key, evidence="no device", resume="reconnect")]
                 else:
                     events = [attempt(key), dict(op="pass", id=key, evidence="observed " + key)]
@@ -128,11 +128,20 @@ def closings(progress):
             audit = [
                 dict(part=1, id="release", status="pass", seen="package read back", build="r2")
             ]
+            # Isolate the changed assignment. A stale version would mask a missing check.
             if claim != "missing":
-                second = dict(part=2, id="local", seen="device result", status="block")
+                second = dict(part=2, id="device", seen="device result", status="block")
                 if claim != "offline":
-                    second.update(status="pass", build="r2" if claim == "installed" else "r1")
+                    second.update(status="pass", build="r1" if claim == "oldBuild" else "r2")
+                if claim == "reused":
+                    second.update(id="release", shared="same version")
+                if claim == "swapped":
+                    audit[0]["id"], second["id"] = second["id"], audit[0]["id"]
                 audit.append(second)
+                if claim == "extra":
+                    audit.append(
+                        dict(second, id="release", shared="same version", seen="checksum ok")
+                    )
             event = dict(op="finish", request=request if reread else "Publish", audit=audit)
             try:
                 view = progress.ledger(app, job, revision, event)
@@ -145,7 +154,19 @@ def closings(progress):
                 if any(view[f] != persisted[f] for f in ("action", "remaining", "complete", "rev")):
                     raise ValueError("read and write disagree")
                 outcome = view["action"]
-            yield local, reread, claim, outcome
+            # Project actual IDs and claims. Do not assume that clause 2 names the install.
+            a, *rest = event["audit"]
+            b = rest[0] if rest else {}
+            yield (
+                local,
+                event["request"] == request,
+                a["id"],
+                b.get("id", "missing"),
+                b.get("status") == "block",
+                b.get("build") == "r2",
+                len(rest) > 1,
+                outcome,
+            )
 
 
 def clauses(acceptance, progress):
@@ -169,3 +190,7 @@ def clauses(acceptance, progress):
         if not group:
             raise ValueError(f"no {name} records")
         yield name, group
+
+    from proofs.histories import histories
+
+    yield from histories(progress)

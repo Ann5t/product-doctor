@@ -1,6 +1,7 @@
 """Regression tests exercise public operations and actual packaged CLI behavior."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -46,19 +47,21 @@ def event(key, op="pass", proof="关掉重开，结果一致", **extra):
     return dict(op=op, id=key, evidence=proof, **extra)
 
 
-def finish(*keys, text="交付离线工具", **results):
+def finish(*keys, text="交付离线工具", parts=None, **results):
     audit = []
     for i, key in enumerate(keys):
         status, build = results.get(key, ("pass", "r2"))
         audit.append(
             dict(
-                part=min(i + 1, len(text.splitlines())),
+                part=parts[i] if parts else min(i + 1, len(text.splitlines())),
                 id=key,
                 status=status,
                 build=build,
                 seen=f"入口 {key} 第 {i + 1} 项实测",
             )
         )
+        if key in keys[:i]:
+            audit[-1]["shared"] = "同一承诺及其撤回"
     return dict(op="finish", request=text, audit=audit)
 
 
@@ -207,6 +210,37 @@ class AcceptanceTest(unittest.TestCase):
             )["complete"]
         )
 
+    def test_upgrade_recovers_a_request_lost_before_detachment(self):
+        # Actual old-format records. The new CLI cannot create this history.
+        def digest(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        original = dict(
+            goal="发版",
+            source="约定",
+            brief={"qa": "报告", "ship": "发布"},
+            anchors=[digest("报告"), digest("发布")],
+            items={"ship": {"needs": ["qa"], "output": "result"}},
+        )
+        records = [
+            original,
+            trial("qa"),
+            event("qa"),
+            trial("ship", "提交发布"),
+            dict(op="withdraw", id="qa", anchors=[digest("取消报告")], evidence="撤回"),
+            event("ship", "detach", "取消审批", parent="qa"),
+        ]
+        self.seed_legacy([self.root], records)
+        old = p.ledger(self.root, "work", history=True)
+        pending = p.ledger(self.root, "work")
+        self.assertTrue(pending["confirm_effect"])
+        self.assertEqual((pending["action"], pending["next"]), ("inspect", "ship"))
+        self.reject(trial("ship", "新渠道发布"))
+        self.send(event("ship", "progress", "版本页已有附件", effect="done"))
+        self.reject(trial("ship", "提交发布", verify=True))
+        self.send(trial("ship", "查远端附件", verify=True), event("ship"))
+        self.assertEqual(p.ledger(self.root, "work", history=True)[: len(old)], old)
+
     def test_prior_brief_stays_readable_but_new_closures_require_the_source(self):
         old = dict(goal="旧任务", source="原有需求", brief={"run": "启动"})
         self.seed_legacy([self.root], [old, trial("run"), event("run"), old_finish("run")])
@@ -271,6 +305,7 @@ class AcceptanceTest(unittest.TestCase):
                     "bundle",
                     "gap",
                     text="交付离线工具\n补充原要求",
+                    parts=[1, 2, 1, 1],
                     request=("pass", "r3"),
                     bundle=("pass", "r3"),
                     gap=("pass", "r3"),
@@ -326,6 +361,8 @@ class AcceptanceTest(unittest.TestCase):
                     "pdf",
                     "check",
                     "help",
+                    "pdf",
+                    parts=[1, 2, 1, 1, 1, 3],
                     text="交付离线工具\n补充原要求\n撤回导出",
                     pdf=("withdraw", None),
                     check=("waiting", None),
@@ -463,6 +500,8 @@ class AcceptanceTest(unittest.TestCase):
                 finish(
                     "use",
                     "in",
+                    "in",
+                    parts=[1, 1, 2],
                     text="交付离线工具\n原输入撤回",
                     **{"in": ("withdraw", None)},
                 )

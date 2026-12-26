@@ -96,8 +96,11 @@ class ProgressTest(unittest.TestCase):
                  "watch":item("真机表盘显示"),"edit":item("重开能输入","core")}
         self.assertEqual(self.start(items)["next"],"edit")
         self.act(trial("charts"),False)
-        self.act(trial("edit"))
-        self.assertEqual(self.call("abc")["action"],"inspect")
+        registered = self.act(trial("edit"))
+        self.assertIn("已登记", registered["reason"])
+        resumed = self.call("abc")
+        self.assertEqual(resumed["action"], "inspect")
+        self.assertNotEqual(registered["reason"], resumed["reason"])
         self.act(result("edit",evidence=""),False)
         self.assertEqual(self.act(result("edit"))["next"],"charts")
         self.act(result("watch","block","检查无手表连接",resume="接入手表"))
@@ -167,10 +170,13 @@ class ProgressTest(unittest.TestCase):
         self.assertEqual(self.act(event)["remaining"],["lost","save","export","share"])
         self.act(trial("lost","取消测试"))
         self.act(result("lost",evidence="终止时原记录保留"))
+        # A report alone is not a new build. The repaired build can genuinely
+        # reproduce the same observation using the original procedure.
         self.act(trial("save"),False)
         self.act(trial("save",build="after-fix"))
+        self.assertEqual(self.act(result("save"))["next"],"export")
         self.act(result("save"),False)
-        self.assertEqual(self.act(result("save",evidence="修复后保存并重启，文件完整"))["next"],"export")
+        self.assertEqual(self.call("abc")["items"]["save"]["build"],"after-fix")
 
     def test_pause_is_sticky_with_unresolved_side_effects(self):
         self.start({"import":item("导入记录")})
@@ -217,7 +223,10 @@ class ProgressTest(unittest.TestCase):
         self.start({"base":item("保留原有操作"),"labels":item("美化","idea")})
         self.act({"op":"add","id":"rename","item":item("支持更名"),"origin":"request","source":"用户追加","request":"更名"})
         self.act(result("base","withdraw","用户明确取消原功能"))
-        self.assertEqual(self.call("abc")["next"],"rename")
+        current = self.call("abc")
+        self.assertEqual((current["next"], current["goal"]), ("rename", "支持更名"))
+        self.assertEqual(current["withdrawn"], ["base"])
+        self.assertEqual(current["original_goal"], "完成约定的编辑和交接")
         self.act(trial("rename"))
         self.act(result("rename",evidence="保存后新标题存在"))
         self.act({"op":"add","id":"more","origin":"idea","source":"以后考虑","item":item("统计","idea")})

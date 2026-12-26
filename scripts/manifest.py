@@ -7,6 +7,7 @@ FILES = (
     "scripts/enable.py",
     "scripts/progress.py",
     "scripts/acceptance.py",
+    "scripts/artifacts.py",
     "scripts/policy.py",
     "scripts/requirements.py",
     "scripts/lessons.py",

@@ -11,52 +11,182 @@ else:
 
 
 # Boundaries are cues for review, not a language model or a classifier of intent.
-_BOUNDARY = re.compile(
+_OLD_BOUNDARY = re.compile(
     r"[\r\n。？！；，、;!?]+|(?<!\d),(?!\d)|(?<!\d)\.(?=\s|$)|"
     r"\b(?:and|then|also)\b|并且|同时|以及|(?<!合)并(?!行|发|列|不|非|无|未|存|联|入|集)",
     re.IGNORECASE,
 )
 
 
-def parts(text):
+_BOUNDARY = re.compile(
+    _OLD_BOUNDARY.pattern + r"|(?<![参给赋授赠提])与(?!其)|(?<![缓平调饱柔亲温])和(?!平|谐|睦)|"
+    r"(?:之?后)(?=\s*(?:再|在|同时|也|将|把|更新|安装|启用|发布|同步|下载|部署|检查|验证))",
+    re.IGNORECASE,
+)
+
+
+def parts(text, *, old=False):
     if not isinstance(text, str):
         raise Stop("请从原始委托提供 request 或 --request 文件，不能用待办清单代替")
     text = unicodedata.normalize("NFC", text.lstrip("\ufeff"))
-    chunks = [" ".join(s.split()) for s in _BOUNDARY.split(text)]
+    chunks = [" ".join(s.split()) for s in (_OLD_BOUNDARY if old else _BOUNDARY).split(text)]
     chunks = [s for s in chunks if s]
     if not chunks:
         raise Stop("没有可核对的原始要求")
     return chunks
 
 
+def fingerprints(text, *, old=False):
+    return [hashlib.sha256(s.encode("utf8")).hexdigest() for s in parts(text, old=old)]
+
+
 def capture(event, initial):
     """Only the input boundary can create the ledger's source fingerprints."""
-    if not isinstance(event, dict) or "anchors" in event:
-        raise Stop("不能直接提交原文摘要，请提供原始要求")
+    if not isinstance(event, dict) or {"anchors", "prior", "schema"}.intersection(event):
+        raise Stop("不能直接提交原文摘要或记录版本，请提供原始要求")
     op = event.get("op")
     if (
         initial
         or op in ("finish", "withdraw")
         or (op == "add" and event.get("origin") == "request")
+        or (op == "add" and event.get("origin") == "gap" and "request" in event)
+        or (op == "adopt" and "bindings" in event)
     ):
         event = dict(event)
-        chunks = parts(event.pop("request", None))
-        event["anchors"] = [hashlib.sha256(s.encode("utf8")).hexdigest() for s in chunks]
+        text = event.pop("request", None)
+        event["anchors"] = fingerprints(text)
+        if op == "adopt":
+            event["prior"] = fingerprints(text, old=True)
     return event
 
 
 def match(previous, current):
-    """A fresh reading can restore earlier omissions, never drop a recorded clause."""
-    remaining = iter(current)
+    """Return the new positions of original clauses, preserving order and duplicates."""
+    remaining = iter(enumerate(current, 1))
+    positions = {}
     for number, anchor in enumerate(previous, 1):
-        if anchor not in remaining:
+        for index, digest in remaining:
+            if digest == anchor:
+                positions[number] = index
+                break
+        else:
             raise Stop(f"原要求第 {number} 段缺失、改写或换序。请重读原件，保留后续补充和撤回")
+    return positions
 
 
-def verify(items, anchors, audit):
+def obligations(items):
+    return [key for key, row in items.items() if row["kind"] != "idea"]
+
+
+def initial(items, anchors, bindings=None):
+    """Bind before observing outcomes. Extra clauses stay visible until a gap is filled."""
+    keys = obligations(items)
+    if bindings is None:
+        return {key: [min(i, len(anchors))] for i, key in enumerate(keys, 1)}
+    if not isinstance(bindings, dict) or set(bindings) != set(keys):
+        raise Stop("bindings 须列出每个承诺的原文段号，不含可选想法")
+    for key, numbers in bindings.items():
+        if (
+            not isinstance(numbers, list)
+            or not numbers
+            or not all(type(n) is int and 1 <= n <= len(anchors) for n in numbers)
+            or len(numbers) != len(set(numbers))
+        ):
+            raise Stop(f"请给 {key} 提供不重复的原文段号数组")
+    return {key: list(numbers) for key, numbers in bindings.items()}
+
+
+def unbound(state):
+    assigned = {n for numbers in state["bindings"].values() for n in numbers}
+    return sorted(set(range(1, len(state["anchors"]) + 1)) - assigned)
+
+
+def change(state, e):
+    """Assign the new obligation at the time of a scope change, never at finish."""
+    key = e["id"]
+    links = state["bindings"]
+    current = state["anchors"]
+    cancel = e["op"] == "withdraw"
+    origin = "withdraw" if cancel else e["origin"]
+    if origin == "bug":
+        if "part" in e or "restates" in e:
+            raise Stop("缺陷沿用所属承诺的原文段号")
+        links[key] = [links[e["parent"]][0]]
+        return
+    supplied = e.get("part")
+    incoming = e.get("anchors")
+    if "part" in e and type(supplied) is not int:
+        raise Stop("part 须为原文段号")
+    if origin == "gap":
+        if "restates" in e:
+            raise Stop("补漏使用 part，只有用户变更能重申已有约定")
+        if incoming:
+            positions = match(current, incoming)
+            for target, numbers in links.items():
+                links[target] = [positions[n] for n in numbers]
+            state["anchors"] = current = incoming
+            state.pop("change", None)
+        choices = unbound(state)
+        if not choices and len(current) == 1:
+            choices = [1]
+        allowed = range(1, len(current) + 1)
+    else:
+        if not incoming:
+            raise Stop("请提供本次范围变更的原文")
+        # A single correction may cancel one item and introduce a replacement.
+        previous = state.get("change")
+        if previous and incoming in (previous["source"], current):
+            batch = previous
+        else:
+            delta = incoming[len(current) :] if incoming[: len(current)] == current else incoming
+            if not delta or not any(d not in current for d in delta):
+                raise Stop("未找到新的变更依据，请提供本次补充或撤回的原文")
+            batch = dict(source=delta, first=len(current) + 1, used=[])
+            state["change"] = batch
+            state["anchors"] = current = current + delta
+        allowed = range(batch["first"], len(current) + 1)
+        choices = [n for n in allowed if n not in batch["used"]]
+        # A two-part replacement conventionally names the cancellation first.
+        # Multiple changes in a different order can name their exact part explicitly.
+        if not cancel and len(choices) == 2:
+            choices.reverse()
+    number = supplied if supplied is not None else next(iter(choices), None)
+    if type(number) is not int or number not in allowed:
+        raise Stop("请用 part 指明本次变更对应的原文段号，漏掉的原文用 gap 连同完整 request 补回")
+    if origin != "gap":
+        if current[number - 1] in current[: batch["first"] - 1]:
+            raise Stop("不能用旧要求充当新的变更依据，请核对 part")
+        batch["used"].append(number)
+        # One message can also reaffirm pending work. This is limited to new clauses
+        # and cannot lend evidence from an already accepted result to another item.
+        restates = e.get("restates", {})
+        if not isinstance(restates, dict):
+            raise Stop("restates 应是待验事项到本次重申段号的映射")
+        for target, n in restates.items():
+            if (
+                target not in links
+                or target == key
+                or type(n) is not int
+                or n not in allowed
+                or n in batch["used"]
+                or state["items"][target].get("state") in ("pass", "withdraw")
+            ):
+                raise Stop("重申只能指向待验事项和本次尚未分配的段号")
+            links[target].append(n)
+            batch["used"].append(n)
+    if cancel:
+        if number in links[key]:
+            raise Stop("这段原文已经用于该项，撤回需要新的变更依据")
+        links[key].append(number)
+    else:
+        links[key] = [number]
+
+
+def verify(items, anchors, audit, bindings=None):
     """Every clause and every agreed item needs an independently observed outcome."""
     if not anchors or not isinstance(audit, list):
         raise Stop("请对照原文逐段提交 audit。用 --scan 只看原要求")
+    pairs = {(n, k) for k, ns in (bindings or {}).items() for n in ns}
     covered, checked, observations = set(), set(), set()
     for entry in audit:
         if not isinstance(entry, dict) or entry.keys() - {
@@ -74,6 +204,12 @@ def verify(items, anchors, audit):
         row = items.get(key) if isinstance(key, str) else None
         if not row or row["kind"] == "idea":
             raise Stop(f"原文第 {number} 段尚无对应承诺。漏项先用 add 补回")
+        if bindings is not None:
+            if (number, key) not in pairs:
+                raise Stop(
+                    f"原文第 {number} 段未分配给 {key} 或重复核对。漏项用 add 补回，shared 不能改配"
+                )
+            pairs.remove((number, key))
         if "shared" in entry and not isinstance(entry["shared"], str):
             raise Stop("shared 需要文字说明")
         if key in checked:
@@ -108,6 +244,9 @@ def verify(items, anchors, audit):
     missing = set(range(1, len(anchors) + 1)) - covered
     if missing:
         raise Stop(f"原文第 {min(missing)} 段没有验收依据。用 --scan 复查，漏项先用 add 补回")
-    absent = {k for k, row in items.items() if row["kind"] != "idea"} - checked
+    if pairs:
+        number, key = min(pairs)
+        raise Stop(f"缺少原文第 {number} 段对应 {key} 的实际观察")
+    absent = set(obligations(items)) - checked
     if absent:
         raise Stop("以下承诺未与原要求和结果核对：" + "、".join(sorted(absent)))
