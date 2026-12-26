@@ -119,12 +119,27 @@ def unbound(state):
     return sorted(set(range(1, len(state["anchors"]) + 1)) - assigned)
 
 
+def start_work(state, event):
+    """A settled instruction cannot withdraw later work. Leave its unused parts open."""
+    batch = state.get("change")
+    if not batch:
+        return
+    interrupted = batch.get("interrupted", ())
+    if any("pending" in state["items"][k] for k in interrupted):
+        return
+    if event.get("verify") and event["id"] in interrupted:
+        return
+    # Derive expiry from the chronology even when reading an earlier schema.
+    # Old accepted events stay readable. New writes cannot inherit their permission.
+    batch.setdefault("expired", set()).update(batch["used"])
+
+
 def suspend_change(state):
     """Keep unassigned clauses while a receipt takes priority over a scope change."""
     batch = state.get("change")
     if not batch:
         return
-    if batch.get("replacement") or any(n >= batch["first"] for n in unbound(state)):
+    if batch.get("shared") or any(n >= batch["first"] for n in unbound(state)):
         batch["reserved"] = list(batch["used"])
     else:
         state.pop("change")
@@ -165,17 +180,21 @@ def change(state, e):
         previous = state.get("change")
         if previous and incoming in (previous["source"], current):
             batch = previous
+            if incoming == current:
+                batch["full"] = True
         else:
             full = incoming[: len(current)] == current
             delta = incoming[len(current) :] if full else incoming
-            if not delta or not ((restore and full) or any(d not in current for d in delta)):
+            if not delta or not (full or any(d not in current for d in delta)):
                 raise Stop("未找到新的变更依据，请提供本次补充或撤回的原文")
             batch = dict(source=delta, first=len(current) + 1, used=[], full=full)
             state["change"] = batch
             state["anchors"] = current = current + delta
         reserved = set(batch.get("reserved", ()))
-        if origin == "request" and "part" in e:
-            reserved.difference_update(batch.get("replacement", ()))
+        if "part" in e:
+            reserved.difference_update(batch.get("shared", ()))
+        if not (state.get("_v14") or state.get("_v15")):
+            reserved.update(batch.get("expired", ()))
         allowed = [n for n in range(batch["first"], len(current) + 1) if n not in reserved]
         choices = [n for n in allowed if n not in batch["used"]]
         # A two-part replacement conventionally names the cancellation first.
@@ -184,30 +203,45 @@ def change(state, e):
             choices.reverse()
     selected = parts_for(supplied if "part" in e else next(iter(choices), None), allowed)
     if origin != "gap":
+        # Re-delivery of an old clause is not a new instruction. A new occurrence
+        # in the full transcript may repeat an earlier request for the same action.
+        def previous_words(owner):
+            return state.setdefault("scope_words", {}).setdefault(
+                owner,
+                {
+                    "withdraw": set(),
+                    "reopen": {current[n - 1] for n in links[owner]},
+                },
+            )
 
-        def assign(values):
-            if any(
-                current[n - 1] in current[: batch["first"] - 1]
-                and not (
-                    restore and batch.get("full") and current[n - 1] == current[links[key][0] - 1]
-                )
-                for n in values
-            ):
-                raise Stop("不能用旧要求充当新的变更依据，请核对 part")
+        def remember(owner, role, values):
+            known = previous_words(owner)[role]
+            assign(values, known if batch["full"] else ())
+            known.update(current[n - 1] for n in values)
+
+        def assign(values, permitted=(), *, new_item=False):
+            old = set(current[: batch["first"] - 1])
+            words = {current[n - 1] for n in values}
+            # A full transcript proves the occurrence is new, not which item it
+            # describes. Tie a repeated condition to a new clause in this group.
+            fresh_group = new_item and batch["full"] and bool(words - old)
+            if not fresh_group and (words & old).difference(permitted):
+                raise Stop("不能用旧要求充当新的变更依据，请核对 part 或附按时间追加的完整原文")
             batch["used"].extend(values)
 
-        assign(selected)
-        if (
-            cancel
-            and len(batch["source"]) == 1
-            and (
-                state.get("attempt", {}).get("interrupted")
-                or any("pending" in row for row in state["items"].values())
-            )
-        ):
-            batch["replacement"] = selected
-        if origin == "request":
-            batch.pop("replacement", None)
+        if cancel or restore:
+            remember(key, origin, selected)
+        else:
+            assign(selected, new_item=True)
+        # A single directive can affect several items. Settling an outstanding
+        # request must not consume its wording. Only an explicit part can re-use it,
+        # and the same item cannot claim that part twice. A new message closes it.
+        interrupted = {k for k, row in state["items"].items() if "pending" in row}
+        if state.get("attempt"):
+            interrupted.add(state["attempt"]["id"])
+        if interrupted:
+            batch.setdefault("interrupted", set()).update(interrupted)
+            batch.setdefault("shared", set()).update(selected)
         restates = e.get("restates", {})
         if not isinstance(restates, dict):
             raise Stop("restates 应是待验事项到本次重申段号的映射")
@@ -220,7 +254,9 @@ def change(state, e):
                 or state["items"][target].get("state") in ("pass", "withdraw")
             ):
                 raise Stop("重申只能指向待验事项和本次尚未分配的段号")
-            assign(extra)
+            # Reaffirming a still-active item carries that item's earlier positive
+            # wording, never a cancellation or a different item's instruction.
+            remember(target, "reopen", extra)
             links[target].extend(extra)
     if cancel or restore:
         if set(selected).intersection(links[key]):

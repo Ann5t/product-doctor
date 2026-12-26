@@ -60,5 +60,10 @@ def defer(*, stalled, urgent):
     return stalled and not urgent
 
 
+def prior(*, due, required, versioned, conflict):
+    """The original receipt may be valid while the current result is still missing."""
+    return due and (conflict or (required and not versioned))
+
+
 def scale(*, full, versioned, sample_matches):
     return not full or (versioned and sample_matches)

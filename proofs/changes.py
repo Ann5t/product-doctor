@@ -16,11 +16,11 @@ class Task:
         self.root, self.name = root, name
         self.view = p.ledger(root, name, 0, initial)
 
-    def send(self, *events):
+    def send(self, *events, paths=()):
         for event in events:
             if self.view.get("lesson") and event["op"] == "pass":
                 event["applied"] = "checked the actual release"
-            self.view = self.ledger(self.root, self.name, self.view["rev"], event)
+            self.view = self.ledger(self.root, self.name, self.view["rev"], event, paths=paths)
         return self.view
 
     def accepts(self, event):
@@ -187,6 +187,25 @@ def reports(p, root):
 
 
 def changes(p):
+    from proofs.contracts import (
+        alignments,
+        batches,
+        change_window,
+        copy_history,
+        group_changes,
+        handoffs,
+        instructions,
+        known_prerequisites,
+        known_results,
+        parallel_receipts,
+        promotions,
+        repeated_terms,
+        replacements,
+        retries_after_refusal,
+        revivals,
+        sample_purpose,
+    )
+
     with (
         TemporaryDirectory() as folder,
         patch.dict(os.environ, CODEX_HOME=str(Path(folder) / "user")),
@@ -200,3 +219,22 @@ def changes(p):
             ("reports", reports),
         ):
             yield label, list(cases(p, root))
+        for label, cases in (
+            ("promotions", promotions),
+            ("batches", batches),
+            ("instructions", instructions),
+            ("knownResults", known_results),
+            ("knownPrerequisites", known_prerequisites),
+            ("handoffs", handoffs),
+            ("parallelReceipts", parallel_receipts),
+            ("revivals", revivals),
+            ("replacements", replacements),
+            ("refusals", retries_after_refusal),
+            ("samplePurpose", sample_purpose),
+            ("alignments", alignments),
+            ("groupChanges", group_changes),
+            ("copyHistory", copy_history),
+            ("repeatedTerms", repeated_terms),
+            ("changeWindow", change_window),
+        ):
+            yield label, list(cases(Task, p, root))

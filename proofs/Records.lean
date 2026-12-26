@@ -97,5 +97,56 @@ def reports (prior changed : Bool) (route : Route) (pending : Bool)
   pending == (route == .pending) && last == expected && current &&
     r1 == (prior || (!changed && expected == .done)) && r2 == (changed && expected == .done)
 
+-- Expected user outcomes, independent of the rule that selected the action.
+def promotions (stamped _loss advised substitute needsNew finished : Bool) : Bool :=
+  advised && !substitute && (needsNew != stamped) && finished
+
+def batches (changed _late _loss premature owed sampled needsNew finished : Bool) : Bool :=
+  !premature && owed && sampled && (needsNew == changed) && finished
+
+def instructions (pending _repeat _pause stale withdrawn confirm finished : Bool) : Bool :=
+  !stale && withdrawn && (pending == confirm) && finished
+
+def knownResults (_read _restart _file duplicate reused finished : Bool) : Bool :=
+  !duplicate && !reused && finished
+
+def knownPrerequisites (_declared _refused _linked _restart retained retry changed duplicate closed : Bool) : Bool :=
+  retained && !retry && !changed && !duplicate && closed
+
+def handoffs (missing attached _init add submitted kept remote required discarded finished : Bool) : Bool :=
+  (add == missing) && (submitted != missing) && kept && remote &&
+    (attached == required) && !discarded && finished
+
+def parallelReceipts (_active _done _repeat wrong paused accepted correct sameBuild kept finished : Bool) : Bool :=
+  !wrong && !paused && accepted && correct && sameBuild && kept && finished
+
+def revivals (parallel _earlier _restored _done work exclusive blocked inspectReceipt finished : Bool) : Bool :=
+  (parallel == work) && exclusive && blocked && inspectReceipt && finished
+
+def replacements (_read _full _early premature reused samePart finished : Bool) : Bool :=
+  !premature && !reused && samePart && finished
+
+def samplePurpose (sampled verified reset ready accepted finished : Bool) : Bool :=
+  let allowed := sampled && verified && !reset
+  (ready == allowed) && (accepted == allowed) && finished
+
+def refusals (parallel _pause _outage _firstLoss _secondLoss _full wrongBuild retry switched change repeated blocked finished : Bool) : Bool :=
+  !wrongBuild && retry && (parallel == switched) && change && !repeated && blocked && finished
+
+def alignments (_peer _order _flip reopens guided finished : Bool) : Bool :=
+  reopens && guided && finished
+
+def groupChanges (_linked _done _full reused assigned stale finished : Bool) : Bool :=
+  !reused && assigned && !stale && finished
+
+def copyHistory (separate merge explained _left _right closed : Bool) : Bool :=
+  closed == (!separate || !merge || explained)
+
+def repeatedTerms (_cancel _first _repeat stale borrowed ambiguous bound missed finished : Bool) : Bool :=
+  !stale && !borrowed && !ambiguous && bound && !missed && finished
+
+def changeWindow (_inflight _full _pause during later old14 old15 separate finished : Bool) : Bool :=
+  !during && !later && !old14 && !old15 && separate && finished
+
 end Records
 end Doctor

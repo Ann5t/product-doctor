@@ -41,6 +41,10 @@ def canSwitchLaw (ready urgent explained answer : Bool) : Bool :=
 def deferLaw (stalled urgent answer : Bool) : Bool :=
   answer == (stalled && !urgent)
 
+def priorLaw (due required versioned conflict prior : Bool) : Bool :=
+  if prior then due && (conflict || (required && !versioned))
+  else !due || (!conflict && (!required || versioned))
+
 def scaleLaw (full versioned sampleMatches answer : Bool) : Bool :=
   answer == (!full || (versioned && sampleMatches))
 

@@ -589,6 +589,43 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(p.ledger(self.root, "work")["rev"], 5)
         self.assertEqual(p.ledger(linked, "work")["rev"], 4)
 
+    def test_task_metadata_does_not_move_a_pending_request_or_delivery(self):
+        linked = self.new_worktree()
+        path = self.root / "Tool.zip"
+        path.write_bytes(b"verified output")
+        origin = p.normalized(self.root)
+        self.send(plan({"bundle": "成品文件"}, bundle={"output": "file"}), trial("bundle"))
+        for op in ("pause", "resume"):
+            v = p.ledger(linked, "work", self.rev, dict(op=op, evidence="用户确认"))
+            self.rev = v["rev"]
+            self.assertEqual(v["other_worktree"], origin)
+        self.send(event("bundle", applied="在原工作树核对交付的文件"), paths=[path])
+        self.send(finish("bundle"), paths=[path])
+        self.assertFalse((linked / path.name).exists())
+        view = p.ledger(
+            linked,
+            "work",
+            self.rev,
+            dict(op="add", id="maybe", origin="idea", item={"accept": "以后做"}, source="备选"),
+        )
+        self.assertEqual(view["other_worktree"], origin)
+        self.assertTrue(view["complete"])
+        self.assertEqual(p.ledger(linked, "work")["other_worktree"], origin)
+        self.assertNotIn("other_worktree", p.ledger(self.root, "work"))
+
+    def test_receipt_recovery_carries_its_original_worktree_across_other_work(self):
+        linked = self.new_worktree()
+        self.send(
+            plan({"ship": "上传", "other": "其他检查"}, ship={"output": "result"}),
+            trial("ship"),
+            event("ship", "withdraw", "取消上传"),
+        )
+        p.ledger(linked, "work", self.rev, trial("other", mode="read"))
+        result = p.ledger(linked, "work", self.rev + 1, event("other"))
+        self.assertEqual(result["next"], "ship")
+        self.assertEqual(result["other_worktree"], p.normalized(self.root))
+        self.assertNotIn("other_worktree", p.ledger(self.root, "work"))
+
     def test_worktree_resume_rejects_stale_writer_and_does_not_pool_clones(self):
         linked = self.new_worktree()
         self.send(plan({"zip": "打包"}), trial("zip"))
@@ -601,6 +638,400 @@ class AcceptanceTest(unittest.TestCase):
         self.git("clone", "--no-local", str(self.root), str(clone))
         self.assertEqual(p.ledger(clone), [])
         self.assertFalse(any(clone.glob("*.sqlite3")))
+
+    def test_repeated_condition_refers_to_the_previous_owner_and_new_position(self):
+        raw = "上传压缩包。更新本机。"
+        self.send(
+            dict(plan({"a": "上传压缩包", "b": "更新本机"}, a={"output": "result"}), request=raw)
+        )
+        for i, words in enumerate(("更新本机。", "继续更新本机。", "继续更新本机。")):
+            if i:
+                raw += "上传压缩包。"
+                self.send(event("a", "reopen", "恢复原事项", request=raw))
+            part = 3 + 3 * i
+            text = raw + "取消上传。"
+            self.reject(
+                event("a", "withdraw", text + "上传压缩包。", part=part, restates={"b": part + 1})
+            )
+            self.reject(event("a", "withdraw", text + words, part=part, restates={"b": 2}))
+            raw = text + words
+            view = self.send(event("a", "withdraw", raw, part=part, restates={"b": part + 1}))
+            self.assertEqual(view["withdrawn"], ["a"])
+            self.assertEqual(view["next"], "b")
+            self.assertEqual(view["bindings"]["b"][-1], part + 1)
+            self.assertNotIn("unbound_parts", view)
+
+    def test_restored_repair_keeps_its_block_until_the_receipt_can_be_checked(self):
+        view = self.send(
+            plan({"b": "文稿", "a": "发布"}),
+            event("a", "first", "先看发布"),
+            dict(
+                op="add",
+                id="fix",
+                origin="bug",
+                parent="a",
+                source="修复发布",
+                item={"accept": "修复上传", "output": "result"},
+            ),
+            trial("fix", build="r1"),
+            event("a", "withdraw", "取消发布"),
+            event("fix", "block", "查不到原回执", resume="重新联网"),
+            event("a", "reopen", "继续处理", request="恢复发布"),
+        )
+        self.assertEqual(view["next"], "b")
+        self.assertEqual(view["blocked"], ["fix"])
+        self.assertIsNone(view["alternative"])
+        self.reject(trial("fix", build="r1"))
+        self.assertEqual(self.send(trial("b"), event("b"))["action"], "review")
+        row = p.ledger(self.root, "work")["items"]["fix"]
+        self.assertEqual(
+            (row["state"], row["resume"], row["evidence"]), ("block", "重新联网", "查不到原回执")
+        )
+        view = self.send(event("fix", "reopen", "重新联网"))
+        self.assertTrue(view["confirm_effect"])
+        self.reject(trial("fix", build="r1"))
+        self.send(event("fix", "progress", "已查到 r1 回执", effect="done"))
+        self.send(trial("fix", method="回读结果", build="r1", verify=True), event("fix"))
+        self.assertEqual(self.send(trial("a", build="r1"), event("a"))["action"], "review")
+
+    def test_one_clause_replacement_waits_for_an_unrelated_operation(self):
+        clause = "旧说明改成操作指南"
+        view = self.send(
+            dict(
+                plan({"b": "上传", "a": "旧说明"}, b={"output": "result"}), request="上传。旧说明。"
+            ),
+            trial("b"),
+            event("a", "withdraw", clause, part=3),
+        )
+        self.assertEqual((view["action"], view["next"]), ("inspect", "b"))
+        extra = dict(
+            op="add",
+            id="guide",
+            origin="request",
+            source="用户更正",
+            request=clause,
+            part=3,
+            item={"accept": "操作指南"},
+            affects=[],
+            reason="上传和说明相互独立",
+        )
+        self.reject(extra)
+        self.send(event("b", "progress", "已收到上传回执", effect="done"))
+        self.reject(dict(extra, part=1))
+        view = self.send(extra)
+        self.assertEqual(view["bindings"]["guide"], [3])
+        self.assertEqual(view["bindings"]["a"], [2, 3])
+        self.assertEqual(view["request_parts"], 3)
+        self.send(
+            trial("b", method="按地址回读", verify=True), event("b"), trial("guide"), event("guide")
+        )
+        self.assertTrue(
+            self.send(
+                finish(
+                    "b",
+                    "a",
+                    "a",
+                    "guide",
+                    text="上传。旧说明。" + clause,
+                    parts=[1, 2, 3, 3],
+                    a=("withdraw", None),
+                )
+            )["complete"]
+        )
+
+    def test_repeated_absence_is_recorded_without_scheduling_the_same_retry(self):
+        self.send(plan({"ship": "上传", "local": "文稿"}, ship={"output": "result"}))
+        send = trial("ship")
+        absent = event("ship", "progress", "服务拒绝，确定没有入队", effect="absent")
+        self.assertEqual(self.send(send, absent)["next"], "ship")
+        self.assertEqual(self.send(send, absent)["next"], "local")
+        row = p.ledger(self.root, "work")["items"]["ship"]
+        self.assertEqual(row["last_effect"]["effect"], "absent")
+        self.assertEqual(row["state"], "stalled")
+        self.assertEqual(self.send(trial("local"), event("local"))["action"], "change")
+        self.reject(send)
+        self.send(trial("ship", method="用接收方支持的另一种格式提交"), event("ship"))
+        self.assertTrue(self.send(finish("ship", "local"))["complete"])
+
+    def test_reopened_prerequisite_uses_the_remaining_build_evidence(self):
+        self.send(
+            plan({"draft": "准备", "ship": "发出"}, ship={"needs": ["draft"], "output": "result"}),
+            trial("draft", build="r2"),
+            event("draft"),
+            trial("ship"),
+            event("ship"),
+            dict(
+                op="add",
+                id="fix",
+                origin="bug",
+                parent="ship",
+                source="不一致",
+                item={"accept": "补齐文件", "output": "result"},
+            ),
+            trial("fix", build="r1"),
+        )
+        view = self.send(event("fix"))
+        self.assertEqual(view["next_step"], dict(op="reopen", id="fix"))
+        view = self.send(event("fix", "reopen", "交付目标是 r2"))
+        self.assertEqual(view["next_step"], dict(op="try", id="fix", build="r2"))
+        self.send(dict(trial("fix"), **view["next_step"]), event("fix"))
+        view = p.ledger(self.root, "work")
+        self.assertTrue(view["next_step"]["verify"])
+        self.assertEqual(
+            self.send(
+                dict(trial("ship", method="从公开入口复核"), **view["next_step"]), event("ship")
+            )["action"],
+            "review",
+        )
+
+    def test_legacy_reinstatement_is_not_evidence_that_an_outage_ended(self):
+        events = [
+            plan({"send": "上传"}, send={"output": "result"}),
+            event("send", "block", "传输服务未开通", resume="重新联网"),
+            event("send", "withdraw", "取消上传"),
+            event("send", "reopen", "恢复范围", request="恢复上传"),
+        ]
+        history = [dict(p.requirements.capture(e, i == 0), schema=15) for i, e in enumerate(events)]
+        self.seed_legacy([self.root], history)
+        self.assertEqual(p.ledger(self.root, "work")["blocked"], ["send"])
+        self.reject(trial("send"))
+        self.send(event("send", "reopen", "已恢复连接"), trial("send"), event("send"))
+        current = p.ledger(self.root, "work", history=True)
+        self.assertEqual([row["event"] for row in current[:4]], history)
+        self.assertEqual(p.ledger(self.root, "work")["action"], "review")
+
+    def test_restoring_scope_does_not_clear_an_unrelated_blocker(self):
+        self.send(
+            plan({"send": "上传", "other": "整理文稿"}, send={"output": "result"}),
+            event("send", "block", "账户未开通", resume="开通账户后核对"),
+            event("send", "withdraw", "取消上传"),
+        )
+        v = self.send(event("send", "reopen", "用户仍要文件", request="恢复上传"))
+        self.assertEqual(v["blocked"], ["send"])
+        self.assertEqual(v["next"], "other")
+        self.assertIsNone(v["alternative"])
+        self.assertEqual(p.ledger(self.root, "work")["items"]["send"]["resume"], "开通账户后核对")
+        self.reject(trial("send", instead="先上传"))
+        self.send(trial("other"), event("other"))
+        self.assertEqual(self.send(event("send", "reopen", "账户已开通并登录"))["next"], "send")
+        self.send(trial("send"), event("send"))
+        self.assertTrue(
+            self.send(
+                finish(
+                    "send",
+                    "other",
+                    "send",
+                    "send",
+                    text="交付离线工具。取消上传。恢复上传",
+                    parts=[1, 1, 2, 3],
+                )
+            )["complete"]
+        )
+
+    def test_one_message_can_cancel_two_items_across_a_receipt(self):
+        initial = dict(
+            plan(
+                {"up": "发布", "mail": "通知"}, up={"output": "result"}, mail={"output": "result"}
+            ),
+            request="发布。通知。",
+        )
+        both = "两项全部取消"
+        full = initial["request"] + both
+        self.send(
+            initial,
+            trial("up"),
+            event("up", "withdraw", both, part=3),
+            event("up", "progress", "旧请求的准确回执", effect="done"),
+        )
+        self.reject(event("mail", "withdraw", full, part=2))
+        v = self.send(event("mail", "withdraw", full, part=3))
+        self.assertEqual(v["action"], "review")
+        self.assertEqual(set(v["withdrawn"]), {"up", "mail"})
+        self.assertEqual(v["bindings"], dict(up=[1, 3], mail=[2, 3]))
+        self.reject(trial("mail"))
+        self.assertTrue(
+            self.send(
+                finish(
+                    "up",
+                    "mail",
+                    "up",
+                    "mail",
+                    text=full,
+                    parts=[1, 2, 3, 3],
+                    up=("withdraw", None),
+                    mail=("withdraw", None),
+                )
+            )["complete"]
+        )
+
+    def test_distinct_delivery_locations_need_an_explanation_before_combining(self):
+        places = []
+        for name in ("east", "west"):
+            path = self.root / name / "report.txt"
+            path.parent.mkdir()
+            path.write_bytes(b"report")
+            places.append(path)
+        self.send(
+            plan(
+                {"east": "东站报告", "west": "西站报告"},
+                east={"output": "file"},
+                west={"output": "file"},
+            )
+        )
+        note = self.root / "readme.txt"
+        note.write_bytes(b"notes")
+        for name, path in zip(("east", "west"), places):
+            self.send(trial(name))
+            files = [path, note] if name == "east" else [path]
+            self.send(event(name, applied="按交付目标分别确认位置"), paths=files)
+        self.send(finish("east", "west"), paths=[*places, note])
+        self.send(event("west", "reopen", "两个位置共用一份说明"), trial("west"))
+        self.send(event("west", applied="西站原报告仍在，只补充说明"), paths=[places[1], note])
+        self.assertTrue(self.send(finish("east", "west"), paths=[*places, note])["complete"])
+        self.send(event("west", "reopen", "重新核查第二份"), trial("west"))
+        self.send(event("west", applied="打开文件核实最新内容"), paths=places[:1])
+        check = finish("east", "west")
+        merged = [places[0], note]
+        self.reject(check, paths=merged)
+        check["audit"][1]["shared"] = "委托已调整，两站均从东站读取同一份报告"
+        self.assertTrue(self.send(check, paths=merged)["complete"])
+
+    def test_observed_file_is_not_permission_to_upload_the_same_version(self):
+        path = self.root / "download.zip"
+        path.write_bytes(b"package")
+        self.send(
+            plan({"zip": "已提供可下载文件"}, zip={"output": "file"}), trial("zip", mode="read")
+        )
+        self.send(event("zip", applied="在实际下载位置打开文件"), paths=[path])
+        view = self.send(event("zip", "reopen", "核对交付"))
+        self.assertEqual(view["observed_builds"], ["r2"])
+        self.reject(trial("zip", method="上传到版本页", mode="submit"))
+        self.reject(trial("zip", verify=True))
+        self.send(trial("zip", method="在本地重新生成"))
+        self.send(event("zip", applied="复核重新生成的本地文件"), paths=[path])
+        self.assertTrue(self.send(finish("zip"), paths=[path])["complete"])
+
+    def test_late_receipt_has_its_own_target_while_independent_work_continues(self):
+        view = self.send(
+            plan({"ship": "上传", "other": "整理本地文稿"}, ship={"output": "result"}),
+            trial("ship", build="r1"),
+            event("ship", "withdraw", "取消上传"),
+        )
+        self.assertEqual(view["next"], "other")
+        self.assertEqual(view["pending_effects"], ["ship"])
+        self.reject(event("ship", "progress", "还在核实"))
+        self.reject(event("ship", "progress", effect="unknown"))
+        done = event("ship", "progress", "原上传已生效", effect="done")
+        self.send(event("ship", "block", resume="联网"))
+        self.reject(done)
+        self.send(event("ship", "reopen", "外部服务已可用"), dict(op="pause", evidence="暂缓"))
+        self.reject(done)
+        self.send(dict(op="resume", evidence="按原约定继续"), trial("other", mode="read"))
+        before = p.ledger(self.root, "work")["attempt"]
+        updated = self.send(done)
+        self.assertEqual(updated["withdrawn_effects"]["ship"]["build"], "r1")
+        self.assertEqual(updated["pending_effects"], [])
+        self.assertEqual(p.ledger(self.root, "work")["attempt"], before)
+        self.reject(done)
+        self.assertEqual(self.send(event("other"))["action"], "review")
+
+    def test_file_evidence_does_not_reclassify_a_remote_action(self):
+        attached = self.root / "release.md"
+        attached.write_bytes(b"release notes")
+        self.send(plan({"ship": "上传并核对发布说明"}, ship={"output": "result"}), trial("ship"))
+        self.send(event("ship"), paths=[attached])
+        self.reject(finish("ship"))
+        self.assertTrue(self.send(finish("ship"), paths=[attached])["complete"])
+        view = self.send(event("ship", "reopen", "改用新版本"))
+        self.assertEqual(view["output"], "result")
+        self.assertTrue(view["file_required"])
+        self.reject(trial("ship"))
+        self.send(trial("ship", build="r3"))
+        self.reject(event("ship", "stalled"))
+        self.reject(trial("ship", method="另行提交", build="r3"))
+        self.reject(event("ship"))
+        self.send(event("ship"), paths=[attached])
+        self.assertTrue(
+            self.send(finish("ship", ship=("pass", "r3")), paths=[attached])["complete"]
+        )
+
+    def test_missing_condition_precedes_external_action(self):
+        text = "上传报告。上传前隐藏姓名。"
+        view = self.send(dict(plan({"ship": "上传报告"}, ship={"output": "result"}), request=text))
+        self.assertEqual(view["unbound_parts"], [2])
+        self.assertEqual(view["next_step"], dict(op="add", origin="gap", part=2))
+        self.reject(trial("ship"))
+        self.reject(trial("ship", mode="submit"))
+        self.send(trial("ship", mode="read"), event("ship", "progress", "只读核对服务状态"))
+        self.send(
+            dict(
+                op="add",
+                id="hide",
+                origin="gap",
+                source="第二段",
+                part=2,
+                item={"accept": "确认匿名"},
+            )
+        )
+        self.reject(trial("ship", mode="submit"))
+        self.reject(trial("hide", mode="submit", build="r1", full=True))
+        self.assertEqual(self.send(trial("hide"), event("hide"))["next"], "ship")
+        self.send(trial("ship"), event("ship"))
+        self.assertTrue(self.send(finish("ship", "hide", text=text, parts=[1, 2]))["complete"])
+
+    def test_repository_initialization_keeps_the_unconfirmed_operation(self):
+        goal = plan({"ship": "上传发布包"}, ship={"output": "result"})
+        self.send(goal, trial("ship", mode="submit"))
+        original = p.ledger(self.root, "work", history=True)
+        linked = self.new_worktree()
+        for root in (self.root, linked):
+            self.assertEqual([u["job"] for u in p.ledger(root)], ["work"])
+            self.assertEqual(p.ledger(root, "work")["action"], "inspect")
+            self.assertEqual(p.ledger(root, "work", history=True), original)
+            with self.assertRaises(p.Stop):
+                p.ledger(root, "work", 0, goal)
+            with self.assertRaises(p.Stop):
+                p.ledger(root, "work", 2, trial("ship", mode="submit"))
+        self.assertEqual(p.ledger(linked, "work", 2, event("ship"))["action"], "review")
+        self.assertEqual(p.ledger(self.root, "work", history=True)[:2], original)
+        self.assertEqual(p.ledger(self.root, "work")["rev"], 3)
+        self.assertEqual(len(p.ledger(linked)), 1)
+
+    def test_resolve_conflict_and_verify_observation_following_the_proposed_steps(self):
+        view = self.send(
+            plan(
+                {"a": "规则", "b": "说明", "ship": "发布"},
+                ship={"output": "result", "needs": ["a", "b"]},
+            ),
+            trial("a", build="r1"),
+            event("a"),
+            trial("b"),
+            event("b"),
+        )
+        saved = p.ledger(self.root, "work", history=True)
+        self.assertEqual(view["next_step"], {"op": "reopen", "id": "b"})
+        self.reject(trial("ship", build="r1"))
+        self.reject(trial("ship"))
+        self.assertEqual(p.ledger(self.root, "work", history=True), saved)
+        view = self.send(
+            dict(view["next_step"], evidence="说明与实际版本不符"),
+            trial("b", build="r1"),
+            event("b"),
+        )
+        self.assertEqual(view["next_step"], dict(op="try", id="ship", build="r1"))
+        view = self.send(
+            trial("ship", build="r1", mode="read"),
+            event("ship"),
+            event("ship", "reopen", "再次核实"),
+        )
+        self.assertEqual(view["next_step"], dict(op="try", id="ship", build="r1", verify=True))
+        self.assertEqual(view["observed_builds"], ["r1"])
+        self.assertNotIn("applied_builds", view)
+        self.reject(trial("ship", build="r1", mode="submit"))
+        self.reject(trial("ship", build="r1", verify=True))
+        self.send(dict(trial("ship", method="对照外部回执"), **view["next_step"]), event("ship"))
+        results = {k: ("pass", "r1") for k in ("a", "b", "ship")}
+        self.assertTrue(self.send(finish(*results, **results))["complete"])
 
     def test_reused_path_cannot_inherit_progress_from_another_project(self):
         for use_git in (False, True):

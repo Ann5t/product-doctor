@@ -6,6 +6,7 @@ FILES = (
     "agents/openai.yaml",
     "scripts/enable.py",
     "scripts/progress.py",
+    "scripts/history.py",
     "scripts/acceptance.py",
     "scripts/artifacts.py",
     "scripts/policy.py",

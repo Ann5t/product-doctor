@@ -7,7 +7,7 @@ inductive Mark where
   | fresh | sent | unknown | due | stalled | checking | passed | known
   deriving DecidableEq
 inductive Place where
-  | live | blocked | withdrawn | stranded
+  | live | blocked | withdrawn | stranded | suspended
   deriving DecidableEq
 inductive Input where
   | submit | repeatOp | verify | done | absent | report | noNews | sample | accept
@@ -44,6 +44,7 @@ def commands : List Input :=
 def inScope (s : Node) : Bool :=
   if s.place == .live then !s.reviewed || s.mark == .passed
   else if s.place == .stranded then s.mark == .unknown
+  else if s.place == .suspended then s.mark == .fresh || s.mark == .known || s.mark == .due
   else if s.place == .withdrawn && s.mark == .unknown then !s.reviewed
   else s.mark == .fresh || s.mark == .known || s.mark == .unknown || s.mark == .due
 
@@ -55,7 +56,7 @@ def visible (s : Node) : View :=
   let waiting := m == .sent || m == .checking || m == .unknown
   let receipt := s.place == .withdrawn && m == .unknown
   let active := receipt || (s.place == .live && m != .passed)
-  let left := receipt || (s.place != .withdrawn && m != .passed)
+  let left := receipt || (s.place != .withdrawn && s.place != .suspended && m != .passed)
   let selected := !s.paused && active
   let action : Action :=
     if s.paused then .pause
@@ -98,18 +99,22 @@ def follow (s : Node) (i : Input) : Option Node :=
       else if s.place == .withdrawn || s.place == .stranded then change .unknown .stranded
       else change (parked m) .blocked
     | .cancel =>
-      change (parked m) (if s.place == .stranded then .stranded else .withdrawn)
+      let offline := s.place == .stranded || (s.place == .blocked && m == .unknown)
+      let held := s.place == .suspended || s.place == .blocked
+      change (parked m) (if offline then .stranded else if held then .suspended else .withdrawn)
     | .restore =>
       if s.place == .stranded then change .unknown .withdrawn
       else if m == .passed || s.place == .blocked then change (parked m) .live
       else none
     | .reinstate =>
-      if s.place == .withdrawn && m != .unknown then change (parked m) .live else none
+      if s.place == .suspended then change (parked m) .blocked
+      else if s.place == .withdrawn && m != .unknown then change (parked m) .live else none
     | .close => if view.action == .review then some {s with reviewed := true} else none
     | .idea => if view.action == .inspect then none else some s
     | .select =>
       if view.action != .inspect && view.remaining && s.place != .stranded then change m s.place else none
-    | .sample | .resume | .unlink | .adopt => none
+    | .sample => if m == .checking then live .due else none
+    | .resume | .unlink | .adopt => none
 
 def matchesEdge (s : Node) (e : Edge) : Bool :=
   let expected := follow s e.event
@@ -118,6 +123,40 @@ def matchesEdge (s : Node) (e : Edge) : Bool :=
 
 def check (s : Node) (v : View) (es : List Edge) : Bool :=
   v == visible s && es.map Edge.event == commands && es.all (matchesEdge s)
+
+-- A successful response, an explicit user resume and restoration of a blocked
+-- service are inputs from the environment. Cancellation is never an escape.
+def distance (s : Node) : Nat :=
+  if s.paused then 10
+  else if s.place == .blocked || s.place == .stranded then (if s.reviewed then 8 else 9)
+  else if (visible s).action == .deliver then 0
+  else if (visible s).action == .review then 1
+  else match s.mark with
+    | .checking => 2
+    | .known | .stalled | .due => 3
+    | .sent => 4
+    | .fresh => 5
+    | .unknown => 6
+    | .passed => 1
+
+def forward (s : Node) (i : Input) : Bool :=
+  match follow s i with
+  | none => false
+  | some t => inScope t && decide (distance t < distance s)
+
+-- The choice comes from the public summary for each actual witness.
+def progresses (s : Node) (choice : Option Input) : Bool :=
+  match choice with
+  | none => (visible s).action == .deliver
+  | some i =>
+    let allowed := match (visible s).action with
+      | .pause => i == .resume
+      | .blocked => i == .restore
+      | .review => i == .close
+      | .work | .change => i == .submit || i == .verify
+      | .inspect => i == .accept || i == .done
+      | .deliver => false
+    allowed && forward s i && (s.mark != .unknown || i != .done || forward s .absent)
 
 -- Independent conclusion: cancellation, disconnection and pause never imply delivery.
 theorem noUnresolvedDelivery (m : Mark) (p : Place) (a r : Bool)
@@ -140,11 +179,12 @@ private theorem splitAnd {a b : Bool} (h : (a && b) = true) : a = true ∧ b = t
 
 theorem noRepeatUntilReceipt (steps : List Input) (s : Node)
     (h : waiting s = true) (u : steps.all noReceipt = true) :
-    follow (steps.foldl advance s) .repeatOp = none := by
+    follow (steps.foldl advance s) .repeatOp = none ∧
+    follow (steps.foldl advance s) .submit = none := by
   induction steps generalizing s with
   | nil =>
     rcases s with ⟨m, p, a, r⟩
-    cases m <;> first | contradiction | cases a <;> rfl
+    cases m <;> first | contradiction | cases a <;> exact ⟨rfl,rfl⟩
   | cons head tail ih =>
     have pair := splitAnd (List.all_cons.symm.trans u)
     exact ih (advance s head) (waitOne s head h pair.left) pair.right

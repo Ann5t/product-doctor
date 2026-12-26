@@ -37,6 +37,7 @@ RULES = {
     "compatible": "passed versioned same required",
     "can_switch": "ready urgent explained",
     "defer": "stalled urgent",
+    "prior": "due required versioned conflict",
     "scale": "full versioned sample_matches",
 }
 THEOREMS = (
@@ -49,8 +50,10 @@ THEOREMS = (
     "Graph.noUnresolvedDelivery",
     "Operations.noResubmit",
     "Operations.readOnly",
-    "checked_operations",
+    "Operations.checked",
+    "Operations.canSample",
     "checked_reachability",
+    "checked_progress",
     "Graph.commandCoverage",
 )
 # Missing input families and silently reduced coverage cannot refresh the packaging record.
@@ -60,11 +63,27 @@ COVERAGE = {
     "closing": 42,
     "scope": 18,
     "pending": 16,
-    "graph": 52,
+    "graph": 64,
     "impact": 24,
     "parts": 8,
     "versions": 8,
     "reports": 18,
+    "promotions": 4,
+    "batches": 8,
+    "instructions": 8,
+    "knownResults": 8,
+    "knownPrerequisites": 16,
+    "handoffs": 8,
+    "parallelReceipts": 8,
+    "revivals": 16,
+    "replacements": 8,
+    "refusals": 64,
+    "samplePurpose": 8,
+    "alignments": 8,
+    "groupChanges": 8,
+    "copyHistory": 32,
+    "repeatedTerms": 8,
+    "changeWindow": 8,
     "copies": 4,
     "retry": 32,
     "late": 2,
@@ -76,12 +95,14 @@ INPUTS = (
     "scripts/acceptance.py",
     "scripts/artifacts.py",
     "scripts/progress.py",
+    "scripts/history.py",
     "proofs/check.py",
     "proofs/Policy.lean",
     "proofs/Operations.lean",
     "proofs/Graph.lean",
     "proofs/graph.py",
     "proofs/changes.py",
+    "proofs/contracts.py",
     "proofs/Records.lean",
     "proofs/records.py",
     "proofs/Histories.lean",
@@ -135,32 +156,25 @@ def check_projection(progress, answer, *, paused, pending, ready, stalled, revie
 
 
 def operation_certificate(ops):
-    """Render the total production table. Lean's two inductive types close both domains."""
-    rows = ["namespace Operations", "def actual : Phase → Signal → Option Phase"]
+    """Use the exact finite Python function as data for every receipt theorem."""
+    rows = ["def actual : Phase → Signal → Option Phase"]
     for phase, signal in itertools.product(ops.Phase, ops.Signal):
         result = ops.transition(phase, signal)
         if result is not None and not isinstance(result, ops.Phase):
             raise ValueError("invalid operation state")
         answer = f"some .{result.name}" if result else "none"
         rows.append(f"  | .{phase.name}, .{signal.name} => {answer}")
-    rows.extend(
-        [
-            "end Operations",
-            "theorem checked_operations (p : Operations.Phase) (s : Operations.Signal) :",
-            "    Operations.actual p s = Operations.rule p s := by",
-            "  cases p <;> cases s <;> rfl",
-            "#print axioms checked_operations",
-        ]
-    )
-    return rows
+    return "\n".join(rows)
 
 
 def graph_certificate(progress, lines):
     from proofs.graph import explore
 
-    nodes, checks = [], []
+    nodes, checks, choices = [], [], []
     witnesses, sizes = {}, set()
-    for node, view, edges, path in explore(progress, OPS):
+    for node, view, edges, path, proposal in explore(progress, OPS):
+        choice = f"some .{proposal}" if proposal else "none"
+        choices.append(f"({node}, {choice})")
         witnesses[f"checked_graph_{len(nodes)}"] = " -> ".join(("start", *path))
         sizes.add(len(edges))
         nodes.append(node)
@@ -176,6 +190,15 @@ def graph_certificate(progress, lines):
             "    visited.contains ⟨m, p, a, r⟩ = Graph.inScope ⟨m, p, a, r⟩ := by",
             "  cases m <;> cases p <;> cases a <;> cases r <;> rfl",
             "#print axioms checked_reachability",
+            "def responses : List (Graph.Node × Option Graph.Input) := ["
+            + ", ".join(choices)
+            + "]",
+            "def successfulResponse (s : Graph.Node) : Option Graph.Input :=",
+            "    (responses.find? (fun x => x.1 == s)).bind (fun x => x.2)",
+            "theorem checked_progress (m : Graph.Mark) (p : Graph.Place) (a r : Bool) :",
+            "  (!Graph.inScope ⟨m,p,a,r⟩ || Graph.progresses ⟨m,p,a,r⟩ (successfulResponse ⟨m,p,a,r⟩)) = true := by",
+            "  cases m <;> cases p <;> cases a <;> cases r <;> rfl",
+            "#print axioms checked_progress",
         ]
     )
     return checks, witnesses, sizes.pop()
@@ -196,6 +219,10 @@ def certificate(acceptance, progress):
             "Histories.lean",
         )
     )
+    marker = "-- @production-transition"
+    if source.count(marker) != 1:
+        raise ValueError("missing production transition table")
+    source = source.replace(marker, operation_certificate(acceptance.operations))
     lines = [source, "namespace Doctor", "set_option maxHeartbeats 2000000"]
     count = 0
     public = {k for k, v in vars(policy).items() if not k.startswith("_") and callable(v)}
@@ -234,7 +261,6 @@ def certificate(acceptance, progress):
             ]
         )
 
-    lines.extend(operation_certificate(acceptance.operations))
     totals = {}
     graph, witnesses, width = graph_certificate(progress, lines)
     for label, rows in itertools.chain(clauses(acceptance, progress), [("graph", graph)]):

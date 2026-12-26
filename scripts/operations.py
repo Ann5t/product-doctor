@@ -54,9 +54,7 @@ def transition(phase, signal):
     if signal == Signal.accept:
         return Phase.idle
     if signal in (Signal.interim, Signal.sample) and phase != Phase.sending:
-        if phase == Phase.verifying:
-            return Phase.due if signal == Signal.interim else None
-        return Phase.idle
+        return Phase.due if phase == Phase.verifying else Phase.idle
     return None
 
 
@@ -92,7 +90,30 @@ def phase(row, attempt=None):
     return Phase.due if "verify_only" in row else Phase.idle
 
 
-def begin(row, event, build, method):
+def set_sample(row, build=None, *, verify=False):
+    """A preflight can qualify submission. Independent readback needs its own sample."""
+    row.pop("sample", None)
+    row.pop("sample_verify", None)
+    if build:
+        row["sample"] = build
+        row["sample_verify"] = verify
+
+
+def known(row, build):
+    return build in row.get("applied_builds", {}) or build in row.get("observed_builds", {})
+
+
+def observed(row, build, method):
+    """Seeing a live result is evidence against resubmission, not proof we sent it."""
+    # The actual observation belongs to the operation, including prerequisite work.
+    if build:
+        row.setdefault("observed_builds", {})[build] = method
+        last = row.get("last_effect")
+        if last and (last["effect"] == "absent" or last["build"] != build):
+            row.pop("last_effect")
+
+
+def begin(row, event, build, method, *, legacy=False):
     if type(event.get("verify", False)) is not bool or (event.get("verify") and "mode" in event):
         raise Stop("verify 只能用布尔值，回读时不再指定 mode")
     requested = intent(row, event)
@@ -105,6 +126,13 @@ def begin(row, event, build, method):
             raise Stop("先核实原操作实际生效的版本，不能用新版本替代")
         previous = row["submitted_method"]
     elif previous is not None:
+        current = Phase.due
+    elif (
+        not legacy
+        and build in row.get("observed_builds", {})
+        and requested in (Signal.submit, Signal.verify)
+    ):
+        previous = row["observed_builds"][build]
         current = Phase.due
     result = step(current, requested)
     if result == Phase.sending:
@@ -134,11 +162,44 @@ def interrupt(state, *, park):
     # A read cannot send an operation. Its receipt, if any, is still on the item.
 
 
+def blocked(row):
+    """Work and receipt recovery use the same availability rule."""
+    return row.get("state") == "block" or "receipt_block" in row
+
+
+def park_block(row):
+    """Withdrawing scope never resolves a real-world blocker."""
+    if row.get("state") == "block":
+        key = "receipt_block" if "pending" in row else "scope_block"
+        row[key] = dict(evidence=row["evidence"], resume=row.pop("resume"))
+        row["state"] = "open"
+
+
+def restore_block(row):
+    """Restoring scope and resolving the cause of a block are separate events."""
+    key = "receipt_block" if "receipt_block" in row else "scope_block"
+    if key not in row or row.get("state") == "withdraw":
+        return False
+    row.update(state="block", **row.pop(key))
+    return True
+
+
+def parked_receipt(state, event):
+    """Resolve one withdrawn request without preempting an unrelated active task."""
+    if state.get("paused") or event["op"] != "progress" or "effect" not in event:
+        return None
+    key = event.get("id")
+    row = state["items"].get(key) if isinstance(key, str) else None
+    if row and row.get("state") == "withdraw" and not blocked(row):
+        return row.get("pending")
+    return None
+
+
 def recover(state, *, include_withdrawn=False):
     if state.get("attempt"):
         return
     for row in state["items"].values():
-        if "pending" not in row or row.get("state") == "block" or "receipt_block" in row:
+        if "pending" not in row or blocked(row):
             continue
         if row.get("state") == "withdraw" and not include_withdrawn:
             continue
@@ -164,7 +225,7 @@ def record_effect(row, build, method, effect, evidence):
         row.setdefault("applied_builds", {})[build] = method
 
 
-def result(row, attempt, event, build, method):
+def result(row, attempt, event, build, method, *, legacy=False):
     """Confirming a previous effect and accepting a new deliverable are distinct."""
     if "effect" in event:
         if event["op"] != "progress" or event["effect"] not in ("done", "absent"):
@@ -174,10 +235,22 @@ def result(row, attempt, event, build, method):
         signal = {"pass": Signal.accept, "sample": Signal.sample}.get(event["op"], Signal.interim)
     current = phase(row, attempt)
     target = step(current, signal)
+    stalled = False
     if signal == Signal.absent:
+        # Knowing that nothing happened makes one retry safe. Repeating the same
+        # unchanged attempt cannot be counted as progress indefinitely.
         identity = [method, build, attempt.get("full", False)]
-        if identity in row.get("tried", []):
-            row["tried"].remove(identity)
+        # Losing access to the *receipt* may reset ordinary experiments. The
+        # negative response still belongs to the original submission.
+        tried = row.setdefault("tried", [])
+        misses = row.setdefault("misses", [])
+        stalled = not legacy and identity in misses
+        if not stalled and identity in tried:
+            tried.remove(identity)
+        if stalled and identity not in tried:
+            tried.append(identity)
+        if identity not in misses:
+            misses.append(identity)
     if target == Phase.due and signal == Signal.done:
         row["verify_only"] = build
         row["submitted_method"] = method
@@ -186,6 +259,8 @@ def result(row, attempt, event, build, method):
     elif current == Phase.sending and signal == Signal.accept:
         record_effect(row, build, method, "done", event["evidence"])
     if signal == Signal.accept:
+        if current == Phase.reading:
+            observed(row, build, method)
         row.pop("verify_only", None)
         row.pop("submitted_method", None)
-    return target
+    return stalled

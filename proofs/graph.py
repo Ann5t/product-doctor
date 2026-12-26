@@ -89,6 +89,10 @@ def observe(view):
     """Read public fields directly. Do not ask the code under test to classify a phase."""
     row = view["items"]["ship"]
     area = {"block": "blocked", "withdraw": "withdrawn"}.get(row.get("state"), "live")
+    if row.get("scope_block"):
+        if area != "withdrawn" or row.get("pending") or not row["scope_block"].get("resume"):
+            raise ValueError("orphaned environmental blocker")
+        area = "suspended"
     if row.get("receipt_block"):
         if area != "withdrawn" or not row.get("pending"):
             raise ValueError("orphaned receipt blocker")
@@ -127,6 +131,22 @@ def observe(view):
         view.get("verify_only", False),
     )
     return node, f"⟨.{view['action']}, {', '.join(map(boolean, flags))}⟩"
+
+
+def recommendation(view):
+    """Ordinary progress at the fixture's known r2, with environment responses supplied."""
+    action = view["action"]
+    if action in ("work", "change"):
+        step = view.get("next_step", {})
+        if step.get("op") != "try" or step.get("id") != "ship" or step.get("build", "r2") != "r2":
+            raise ValueError("no usable proposal for release")
+        prior = view.get("applied_builds", []) + view.get("observed_builds", [])
+        return "verify" if step.get("verify") or "r2" in prior else "submit"
+    if action == "inspect":
+        return (
+            "done" if view.get("confirm_effect") or not view["attempt"].get("verify") else "accept"
+        )
+    return {"pause": "resume", "blocked": "restore", "review": "close", "deliver": None}[action]
 
 
 def successors(p, state, path, ops):
@@ -179,7 +199,8 @@ def explore(p, ops):
             p.ledger(root, key, 0, deepcopy(seed))
             for i, event in enumerate(path, 1):
                 p.ledger(root, key, i, deepcopy(event))
-            if observe(p.ledger(root, key)) != (node, visible):
+            restored = p.ledger(root, key)
+            if observe(restored) != (node, visible):
                 raise ValueError(f"persisted view differs after {path}")
             edges = []
             for name, raw, trial, after in successors(p, state, path, ops):
@@ -188,4 +209,4 @@ def explore(p, ops):
                     seen.add(target)
                     queue.append((trial, after, [*path, raw]))
                 edges.append(f"⟨.{name}, {boolean(after is not None)}, {target}, {view}⟩")
-            yield node, visible, edges, tuple(command(e) for e in path)
+            yield node, visible, edges, tuple(command(e) for e in path), recommendation(restored)

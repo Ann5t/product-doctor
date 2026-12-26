@@ -10,35 +10,34 @@ from contextlib import closing
 from pathlib import Path
 
 if __package__:
-    from . import lessons, requirements
-    from .artifacts import receipts
+    from . import history as history_rules, lessons, requirements
+    from .artifacts import receipts, requires_file
     from . import verified_push as vcs
     from .acceptance import (
         Stop,
         apply_checked,
         check_view,
+        preview,
         decision,
         require,
         historical_verdict,
-        replay_prior,
-        upgrade,
         start,
         token,
     )
 else:
+    import history as history_rules
     import lessons
     import requirements
-    from artifacts import receipts
+    from artifacts import receipts, requires_file
     import verified_push as vcs
     from acceptance import (
         Stop,
         apply_checked,
         check_view,
+        preview,
         decision,
         require,
         historical_verdict,
-        replay_prior,
-        upgrade,
         start,
         token,
     )
@@ -76,6 +75,9 @@ def summary(name, rev, state, detail=False, *, registered=False):
             for k in withdrawn
             if k not in view["pending_effects"] and "last_effect" in rows[k]
         }
+        view["withdrawn_observed"] = {
+            k: list(rows[k]["observed_builds"]) for k in withdrawn if rows[k].get("observed_builds")
+        }
         view["withdrawn_applied"] = {
             k: list(rows[k]["applied_builds"]) for k in withdrawn if rows[k].get("applied_builds")
         }
@@ -97,6 +99,8 @@ def summary(name, rev, state, detail=False, *, registered=False):
         row = state["items"][view["next"]]
         if row.get("output"):
             view["output"] = row["output"]
+        if requires_file(row):
+            view["file_required"] = True
         if (state.get("attempt") or {}).get("interrupted"):
             view["confirm_effect"] = True
         if "verify_only" in row:
@@ -104,6 +108,11 @@ def summary(name, rev, state, detail=False, *, registered=False):
             view["verify_build"] = row["verify_only"]
         if row.get("applied_builds"):
             view["applied_builds"] = list(row["applied_builds"])
+        if row.get("observed_builds"):
+            view["observed_builds"] = list(row["observed_builds"])
+        if "sample" in row:
+            view["sample_build"] = row["sample"]
+            view["sample_verify"] = row.get("sample_verify", False)
         if "verified_prior" in row:
             view["verified_prior"] = row["verified_prior"]
         versions = {
@@ -113,6 +122,7 @@ def summary(name, rev, state, detail=False, *, registered=False):
         }
         if versions:
             view["needs_build"] = versions
+    preview(state, view)
     if historical_verdict(state):
         view["historical_complete"] = not (
             view["remaining"] or state.get("attempt") or state.get("paused")
@@ -127,7 +137,11 @@ def summary(name, rev, state, detail=False, *, registered=False):
             missing = requirements.unbound(state)
             if missing:
                 view["unbound_parts"] = missing
-                if view["action"] in ("work", "change", "review"):
+                if view.get("next_step", {}).get("op") != "add" and view["action"] in (
+                    "work",
+                    "change",
+                    "review",
+                ):
                     view["reason"] += f"。原文第 {missing[0]} 段尚未登记，先核对并用 add 补漏"
         else:
             view["legacy_bindings"] = "旧记录未预先关联原文。多段对应同一结果时先用 adopt 补录"
@@ -138,7 +152,11 @@ def summary(name, rev, state, detail=False, *, registered=False):
         view.update(
             source=state["source"],
             items={
-                k: {f: v for f, v in row.items() if f not in ("tried", "observed")}
+                k: {
+                    f: v
+                    for f, v in row.items()
+                    if f not in ("tried", "observed", "misses", "separate_from")
+                }
                 for k, row in state["items"].items()
             },
         )
@@ -183,50 +201,66 @@ def identity(folder):
     return f"{info.st_dev}:{info.st_ino}:{birth}"
 
 
+def directory_key(path):
+    return f"dir:{identity(path)}:{path}"
+
+
 def project_keys(root):
-    """Use filesystem identity as well as location, never the remote repository URL."""
+    """Locate the repository and its current directories, including pre-init identities."""
     local = normalized(root)
     if not (root / ".git").exists():
-        return [f"dir:{identity(root)}:{local}", local]
+        return directory_key(local), {local: local}, None
     shared = common_dir(root)
-    legacy = "git:" + shared
-    key = f"repo:{identity(shared)}:{shared}"
-    # v0.10 used absolute directories. Verify an old path still belongs to this repository
-    # before accepting its rows. Stale worktree registrations can outlive their checkout.
+    primary = f"repo:{identity(shared)}:{shared}"
     paths = {
         normalized(row[9:])
         for row in git(root, "worktree", "list", "--porcelain", "-z").split("\0")
         if row.startswith("worktree ")
     }
     require(local in paths, "请核对所在工作树根目录")
-    return [key, local, legacy, *sorted(paths - {local})]
+    aliases = {"git:" + shared: None}
+    for path in sorted(paths):
+        if (Path(path) / ".git").exists():
+            # Older releases used only the path. A task started before git init
+            # is stronger evidence, since it is bound to the same directory too.
+            aliases[path] = path
+            aliases[directory_key(path)] = path
+    return primary, aliases, shared
 
 
-def stored_keys(db, keys, job):
+def stored_keys(db, primary, aliases, shared, local, job):
+    keys = [primary, *aliases]
     rows = db.execute(
-        "SELECT DISTINCT project, job FROM steps WHERE project IN ("
+        "SELECT DISTINCT project FROM steps WHERE project IN ("
         + ",".join("?" * len(keys))
         + ")"
         + (" AND job=?" if job else ""),
         [*keys, job] if job else keys,
     )
-    known = {}
-    for project, name in rows:
-        if project not in keys[:3] and project not in known:
-            if not (Path(project) / ".git").exists() or "git:" + common_dir(project) != keys[2]:
-                continue
-        known.setdefault(project, []).append(name)
+    known = []
+    for (project,) in rows:
+        path = aliases.get(project)
+        # A stale worktree registration may now refer to another repository.
+        if path and path != local and common_dir(path) != shared:
+            continue
+        known.append(project)
     if job and len(known) > 1:
-        require(keys[1] in known, "多个旧工作树有同名任务，请回对应目录确认，不能自动合并")
-        return [keys[1]], False
-    return list(known), True
+        # Only disjoint directory histories can be selected by their local path.
+        # Even in the original folder, never choose between two records at that path.
+        folders = [aliases.get(key) for key in known]
+        require(
+            None not in folders and len(set(folders)) == len(folders) and local in folders,
+            "同名任务存在多份进度，请核对项目和工作树，不能自动合并或重复操作",
+        )
+        return [known[folders.index(local)]], False
+    return known, True
 
 
 def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
     """One append per revision. Resolve the project at the CLI, never from a project file."""
     root = Path(root).resolve()
     require(root.is_dir(), "找不到项目目录")
-    keys = project_keys(root)
+    primary, aliases, shared = project_keys(root)
     local = normalized(root)
     if job is not None:
         token(job)
@@ -252,7 +286,7 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
             db.execute("""CREATE TABLE IF NOT EXISTS steps (
                 project TEXT, job TEXT, rev INTEGER, event TEXT NOT NULL,
                 PRIMARY KEY(project,job,rev)) WITHOUT ROWID""")
-        origins, unique_job = stored_keys(db, keys, job)
+        origins, unique_job = stored_keys(db, primary, aliases, shared, local, job)
         if history:
             # Recovery must remain usable even if this version cannot replay a saved decision.
             require(origins, "没有该任务，请核对项目和名称")
@@ -266,15 +300,23 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
         if write:
             db.execute("""CREATE TABLE IF NOT EXISTS workdirs (
                 project TEXT, job TEXT, last_dir TEXT, PRIMARY KEY (project,job)) WITHOUT ROWID""")
-        locations = {}
-        if db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workdirs'"
-        ).fetchone():
+            db.execute("""CREATE TABLE IF NOT EXISTS item_workdirs (
+                project TEXT, job TEXT, item TEXT, last_dir TEXT,
+                PRIMARY KEY (project,job,item)) WITHOUT ROWID""")
+        locations, worktrees = {}, {}
+        tables = {n for (n,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "workdirs" in tables:
             for origin in origins:
                 for name, folder in db.execute(
                     "SELECT job,last_dir FROM workdirs WHERE project=?", (origin,)
                 ):
                     locations[origin, name] = folder
+        if "item_workdirs" in tables:
+            for origin in origins:
+                for name, item, folder in db.execute(
+                    "SELECT job,item,last_dir FROM item_workdirs WHERE project=?", (origin,)
+                ):
+                    worktrees[origin, name, item] = folder
         tasks = {}
         sql = "SELECT job,rev,event FROM steps WHERE project=?" + (" AND job=?" if job else "")
         for origin in origins:
@@ -283,23 +325,9 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 entry = json.loads(data, object_pairs_hook=unique)
                 previous, state = tasks.get((origin, name), (0, None))
                 require(number == previous + 1, "进度记录不连续，请先核实")
-                schema = entry.pop("schema", None)
-                require(schema in (None, 14, 15), "记录版本较新，请更新 Product Doctor 后再接续")
-                if not previous:
-                    state = start(entry, legacy="brief" not in entry, replay=schema is None)
-                elif schema != 15:
-                    require(not state.get("_current"), "记录版本不连续，请核对历史")
-                    replay_prior(state, entry, schema)
-                else:
-                    if not state.get("_current"):
-                        upgrade(state)
-                    apply_checked(state, entry)
-                if schema == 15:
-                    state["_current"] = True
-                tasks[origin, name] = number, state
+                tasks[origin, name] = number, history_rules.replay(state, entry)
         for _, state in tasks.values():
-            if not state.pop("_current", False):
-                upgrade(state)
+            history_rules.current(state)
 
         def view(origin, name, number, state):
             result = summary(
@@ -309,16 +337,19 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 detail=bool(job and not write),
                 registered=write and event.get("op") == "try",
             )
-            if origin != keys[0]:
+            if origin != primary and not origin.startswith("dir:"):
                 result["legacy_project"] = "旧记录只按目录定位，接续前核对是否为原项目"
-            location = locations.get((origin, name), origin)
+            default = locations.get((origin, name), aliases.get(origin) or local)
+            # Pauses and planning never transfer a request or its evidence.
+            current_item = state.get("attempt", {}).get("id") or result.get("next")
+            location = worktrees.get((origin, name, current_item), default)
             if location != local:
                 result["other_worktree"] = location
             return result
 
         if not job:
             return [view(origin, name, *row) for (origin, name), row in tasks.items()]
-        project = next(iter(origins), keys[0])
+        project = next(iter(origins), primary)
         current, state = tasks.get((project, job), (0, None))
         if write:
             require(rev == current, "进度已变或同名任务存在，请读回后再决定")
@@ -332,19 +363,33 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 rule = suggestion(state, event["id"], event["method"])
                 if rule:
                     event = dict(event, lesson=rule)
-            data = json.dumps(dict(event, schema=15), ensure_ascii=False)
+            data = json.dumps(dict(event, schema=history_rules.SCHEMA), ensure_ascii=False)
             if current:
                 apply_checked(state, event)
             else:
                 state = start(event)
-            # Keep every original revision intact when adopting a unique path-based job.
-            if unique_job and project != keys[0]:
+            # Preserve the origin of existing work when a pre-Git job is adopted.
+            location = locations.get((project, job), aliases.get(project) or local)
+            if unique_job and project != primary:
+                for table in ("steps", "item_workdirs"):
+                    db.execute(
+                        f"UPDATE {table} SET project=? WHERE project=? AND job=?",
+                        (primary, project, job),
+                    )
+                for (owner, name, item), folder in list(worktrees.items()):
+                    if (owner, name) == (project, job):
+                        worktrees[primary, job, item] = folder
+                db.execute("DELETE FROM workdirs WHERE project=? AND job=?", (project, job))
+                project = primary
+            if event.get("op") == "try":
+                location = local
+                worktrees[project, job, event["id"]] = local
                 db.execute(
-                    "UPDATE steps SET project=? WHERE project=? AND job=?", (keys[0], project, job)
+                    "INSERT OR REPLACE INTO item_workdirs VALUES (?,?,?,?)",
+                    (project, job, event["id"], local),
                 )
-                project = keys[0]
-            db.execute("INSERT OR REPLACE INTO workdirs VALUES (?,?,?)", (project, job, local))
-            locations[project, job] = local
+            db.execute("INSERT OR REPLACE INTO workdirs VALUES (?,?,?)", (project, job, location))
+            locations[project, job] = location
             current += 1
             db.execute("INSERT INTO steps VALUES (?,?,?,?)", (project, job, current, data))
         require(state is not None, "没有该任务，请核对项目和名称")

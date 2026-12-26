@@ -10,31 +10,49 @@ inductive Signal where
   | work | read | submit | verify | lost | done | absent | accept | interim | sample
   deriving DecidableEq
 
-def rule (p : Phase) (c : Signal) : Option Phase :=
-  let whenIdle := fun (q : Phase) => if p == .idle then some q else none
-  let trial := p == .working || p == .reading
+-- The verifier inserts all transitions from the Python function here.
+-- @production-transition
+
+-- Laws are stated as permitted outcomes. Missing a route is as serious as
+-- granting an invalid one, so the rejected case also has an obligation.
+def allowed (p : Phase) (c : Signal) : Bool :=
   match c with
-  | .work => whenIdle .working
-  | .read => whenIdle .reading
-  | .submit => whenIdle .sending
-  | .verify => if p == .due then some .verifying else none
-  | .lost =>
-    if p == .reading then some .idle
-    else if p == .verifying then some .due
-    else if p == .sending || p == .unknown || p == .working then some .unknown
-    else none
-  | .done | .absent =>
-    if p == .working || p == .sending || p == .unknown then
-      some (if c == .done then .due else .idle)
-    else none
-  | .accept => if trial || p == .sending || p == .verifying then some .idle else none
-  | .interim => if trial then some .idle else if p == .verifying then some .due else none
-  | .sample => if trial then some .idle else none
+  | .work | .read | .submit => p == .idle
+  | .verify => p == .due
+  | .done | .absent => p == .working || p == .sending || p == .unknown
+  | .lost => p != .idle && p != .due
+  | .accept => p == .reading || p == .working || p == .verifying || p == .sending
+  | .interim | .sample => p == .reading || p == .working || p == .verifying
+
+def post (p : Phase) (c : Signal) (q : Phase) : Bool :=
+  match q with
+  | .reading => c == .read
+  | .working => c == .work
+  | .sending => c == .submit
+  | .verifying => c == .verify
+  | .unknown => c == .lost && p != .reading && p != .verifying
+  | .due => c == .done || (p == .verifying && c != .accept)
+  | .idle => c == .absent || c == .accept || (p == .reading && c == .lost) ||
+      (p != .verifying && (c == .sample || c == .interim))
+
+def conforms (p : Phase) (c : Signal) : Bool :=
+  (actual p c).isSome == allowed p c &&
+    match actual p c with
+    | some q => post p c q
+    | none => true
+
+theorem checked (p : Phase) (s : Signal) : conforms p s = true := by
+  cases p <;> cases s <;> rfl
+
+-- The only route to accepting a confirmed result also supports sampling.
+theorem canSample : actual .due .verify = some .verifying ∧
+    actual .verifying .sample = some .due ∧ actual .verifying .accept = some .idle :=
+  ⟨rfl, rfl, rfl⟩
 
 -- From submission itself, through any number of losses, pauses or rejected commands.
 def unresolved (p : Phase) := p == .sending || p == .unknown
 def noAnswer (c : Signal) := c != .done && c != .absent && c != .accept
-def advance (p : Phase) (c : Signal) := (rule p c).getD p
+def advance (p : Phase) (c : Signal) := (actual p c).getD p
 
 theorem preserve (p : Phase) (c : Signal)
     (u : unresolved p = true) (h : noAnswer c = true) :
@@ -46,19 +64,21 @@ private theorem both {a b : Bool} (h : (a && b) = true) : a = true ∧ b = true 
 
 theorem noResubmit (cs : List Signal) (p : Phase)
     (u : unresolved p = true) (h : cs.all noAnswer = true) :
-    rule (cs.foldl advance p) .submit = none := by
+    actual (cs.foldl advance p) .submit = none := by
   induction cs generalizing p with
   | nil => cases p <;> first | contradiction | rfl
   | cons c cs ih =>
     have pair := both (List.all_cons.symm.trans h)
     exact ih (advance p c) (preserve p c u pair.left) pair.right
 
-theorem readOnly (c : Signal) (q : Phase) (h : rule .due c = some q) :
+theorem readOnly (c : Signal) (q : Phase) (h : actual .due c = some q) :
     c = .verify ∧ q = .verifying := by
   cases c <;> first | contradiction | exact ⟨rfl, (Option.some.inj h).symm⟩
 
 end Operations
 
+#print axioms Operations.checked
+#print axioms Operations.canSample
 #print axioms Operations.noResubmit
 #print axioms Operations.readOnly
 end Doctor

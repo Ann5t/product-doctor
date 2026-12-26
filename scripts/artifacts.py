@@ -2,12 +2,14 @@
 
 import hashlib
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 if __package__:
-    from . import requirements
+    from . import policy, requirements
     from .verified_push import Stop
 else:
+    import policy
     import requirements
     from verified_push import Stop
 
@@ -15,6 +17,11 @@ else:
 def require(ok, message):
     if not ok:
         raise Stop(message)
+
+
+def requires_file(row):
+    """A remote result may also have a file to verify. Its submission stays remote."""
+    return row.get("output") == "file" or bool(row.get("file_required"))
 
 
 def receipts(event, paths):
@@ -59,21 +66,95 @@ def versioned(items):
     return upstream(items, requirements.outputs(items))
 
 
-def delivery_conflict(items, key, build):
-    """An explicit order-only boundary also separates its downstream release line."""
+def release_line(items, members):
+    return frozenset(k for k in members if items[k].get("after"))
+
+
+def peers(items, key):
+    """Completed outputs on this release line constrain one another."""
     if not items[key].get("output"):
         return
-
-    def line(target):
-        return {k for k in upstream(items, [target]) if items[k].get("after")}
-
-    current = line(key)
+    current = release_line(items, upstream(items, [key]))
     for other in requirements.outputs(items):
-        previous = items[other]
-        if other != key and previous.get("state") == "pass" and line(other) == current:
-            if previous.get("build") != build:
-                return other
+        if other != key and items[other].get("state") == "pass":
+            if release_line(items, upstream(items, [other])) == current:
+                yield other
+
+
+def shared_build(items, key):
+    """Use the same version witness before and after reopening a prerequisite.
+
+    Outputs on one line and their hard requirements must agree. A shared hard
+    requirement also ties two lines, whereas a mere ordering edge never does.
+    This is advice, not authority to publish or to change the user's target.
+    """
+    groups = {}
+    for destination in requirements.outputs(items):
+        members = upstream(items, [destination])
+        groups.setdefault(release_line(items, members), set()).update(members)
+    linked = {key}
+    pending = list(groups.values())
+    while pending:
+        group = next((group for group in pending if not linked.isdisjoint(group)), None)
+        if group is None:
+            break
+        pending.remove(group)
+        linked.update(group)
+    # An accepted deliverable takes precedence over unfinished preparation or
+    # ancillary repairs. Keep the recorded request order to break ties.
+    choices = [
+        row
+        for k, row in items.items()
+        if k != key and k in linked and row.get("state") == "pass" and row.get("build")
+    ]
+    if choices:
+        reference = min(
+            choices, key=lambda row: (row.get("origin") == "bug", not row.get("output"))
+        )
+        return reference["build"]
     return None
+
+
+def delivery_conflict(items, key, build):
+    return next((k for k in peers(items, key) if items[k].get("build") != build), None)
+
+
+@dataclass(frozen=True)
+class Target:
+    """Facts about the current deliverable, independent of any receipt owed."""
+
+    required: bool
+    sources: tuple
+
+    @classmethod
+    def for_item(cls, items, key):
+        parents = upstream(items, items[key].get("needs", []))
+        sources = sorted(parents | set(peers(items, key)))
+        return cls(
+            key in versioned(items),
+            tuple(
+                (k, items[k]["build"])
+                for k in sources
+                if items[k].get("state") == "pass" and items[k].get("build")
+            ),
+        )
+
+    def conflict(self, build):
+        return next((k for k, other in self.sources if other != build), None)
+
+    def prior(self, row):
+        build = row.get("verify_only")
+        return policy.prior(
+            due="verify_only" in row,
+            required=self.required,
+            versioned=bool(build),
+            conflict=bool(self.conflict(build)),
+        )
+
+    def check(self, build):
+        require(not self.required or build, "交付物和对应的验收项需用 build 标明实际版本")
+        other = self.conflict(build)
+        require(not other, f"与 {other} 的验收版本不符。请核实目标版本，独立发布线用 after")
 
 
 def check_delivery_build(items, key, build):
@@ -99,6 +180,64 @@ def check_files(items, row, files, derived=None):
                 isinstance(derived, str) and any(c.isalnum() for c in derived),
                 "请说明从前置文件到新产物的转换",
             )
+
+
+def destinations(row):
+    return {f[2] for f in row.get("files", ()) if len(f) == 3}
+
+
+def record_files(items, key, files):
+    """Remember the first independently observed destinations, excluding shared attachments."""
+    row = items[key]
+    row["files"] = files
+    locations = destinations(row)
+    if not locations:
+        return
+    for other, peer in items.items():
+        if key == other or peer.get("state") != "pass":
+            continue
+        previous = destinations(peer)
+        if locations - previous and previous - locations:
+            # One record per pair, independent of which item was reopened first.
+            if key not in peer.get("separate_from", {}):
+                row.setdefault("separate_from", {}).setdefault(
+                    other, [sorted(locations), sorted(previous)]
+                )
+
+
+def check_merged_files(items, audit):
+    """An earlier pair of distinct destinations must not silently become a single copy."""
+    first = {}
+    for entry in audit:
+        first.setdefault(entry["id"], entry)
+    for key, entry in first.items():
+        if entry["status"] != "pass":
+            continue
+        current = destinations(items[key])
+        for other, (left, right) in items[key].get("separate_from", {}).items():
+            peer = first.get(other)
+            if not peer or peer["status"] != "pass" or not current:
+                continue
+            previous = destinations(items[other])
+            shared = current & previous
+            if not shared:
+                continue
+            # An added common attachment is fine. A formerly separate copy now
+            # supplied by a single location needs confirmation, even with extras.
+            lost_copy = current <= previous or previous <= current
+            new_shared = shared - (set(left) & set(right))
+            replaced_copy = bool(new_shared) and not (
+                set(left) <= current and set(right) <= previous
+            )
+            if lost_copy or replaced_copy:
+                require(
+                    any(
+                        e.get("shared", "").strip() and e["shared"] != e["seen"]
+                        for e in (entry, peer)
+                    ),
+                    f"{key} 和 {other} 原本分别交付，复验后有文件合并到同一处。请核对两处文件，"
+                    "确实改为共用时在其中一项首条 audit 用 shared 说明依据",
+                )
 
 
 def final_files(items, actual):
