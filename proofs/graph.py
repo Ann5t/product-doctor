@@ -163,11 +163,7 @@ def successors(p, state, path, ops):
     for raw in commands:
         name = command(raw)
         trial = deepcopy(state)
-        event = p.receipts(p.requirements.capture(deepcopy(raw), False), ())
-        if event["op"] == "try":
-            lesson = p.suggestion(trial, event["id"], event["method"])
-            if lesson:
-                event["lesson"] = lesson
+        event = p.prepare(trial, p.receipts(deepcopy(raw), ()))
         if event["op"] == "pass" and trial["items"]["ship"].get("lesson"):
             raw["applied"] = event["applied"] = "checked the actual release"
         try:

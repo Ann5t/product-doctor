@@ -105,7 +105,7 @@ def closings(progress):
     with TemporaryDirectory() as temp, patch.dict(os.environ, CODEX_HOME=str(Path(temp) / "user")):
         app = Path(temp) / "app"
         app.mkdir()
-        request = "Publish and install"
+        request = "Publish. Install."
         cases = product(
             ("omitted", "offline", "installed"),
             BITS,
@@ -195,5 +195,7 @@ def clauses(acceptance, progress):
         yield name, group
 
     from proofs.histories import histories
+    from proofs.continuity import retry_histories
 
     yield from histories(progress)
+    yield "frontier", list(retry_histories(progress))

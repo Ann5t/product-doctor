@@ -5,10 +5,11 @@ import unicodedata
 from copy import deepcopy
 
 if __package__:
-    from . import artifacts, operations, policy, requirements
+    from . import artifacts, facts, operations, policy, requirements
     from . import verified_push as vcs
 else:
     import artifacts
+    import facts
     import operations
     import policy
     import requirements
@@ -56,19 +57,50 @@ def edges(row):
 
 
 def validate_item(item):
-    fields(item, "kind accept", "needs after output")
+    fields(item, "kind accept", "needs after output expected_files expected_variants line")
+    if "line" in item:
+        require(item.get("output"), "line 只标在交付项上")
+        token(item["line"])
     words(item["accept"])
     require(item["kind"] in ORDER, "kind 选 risk、core、must 或 idea")
     require(item.get("output") in (None, "file", "result"), "output 选 file 或 result")
+    if "expected_files" in item:
+        require(item.get("output"), "约定交付文件时请声明 output 为 file 或 result")
+        expected = item["expected_files"]
+        require(
+            (type(expected) is int and expected > 0)
+            or (
+                isinstance(expected, list)
+                and expected
+                and all(
+                    isinstance(name, str)
+                    and name.strip()
+                    and name not in (".", "..")
+                    and not any(char in name for char in "/\\:\0")
+                    for name in expected
+                )
+            ),
+            "expected_files 请填正整数或文件名列表，不带目录",
+        )
+    if "expected_variants" in item:
+        variants = item["expected_variants"]
+        names = item.get("expected_files")
+        require(
+            isinstance(names, list) and isinstance(variants, dict) and variants
+            and all(type(n) is int and 1 <= n <= names.count(name) for name, n in variants.items()),
+            "expected_variants 按文件名填写不同内容的最低种数，不能超过 expected_files 中约定的份数",
+        )
     require(all(isinstance(item.get(k, []), list) for k in ("needs", "after")), "依赖应为数组")
     require(len({token(v) for v in edges(item)}) == len(edges(item)), "依赖标识不能重复")
 
 
-def order(items, first=None):
+def order(items, first=None, *, live=None):
     """A prerequisite inherits the urgency of what it unlocks. Never promote an idea."""
     result, visiting = [], set()
 
     def visit(key):
+        if live is not None and key not in live:
+            return
         require(key in items and items[key]["kind"] != "idea", "不能依赖缺失项或可选想法")
         require(key not in visiting, "事项循环依赖")
         if key in result:
@@ -85,7 +117,10 @@ def order(items, first=None):
     return result
 
 
-def start(plan, *, legacy=False, replay=False):
+def start(plan, *, legacy=False, replay=False, tracked=True):
+    require(isinstance(plan, dict), "需要 JSON 对象")
+    plan = deepcopy(plan)
+    literal = tuple(plan.pop("literal", ()))
     fields(plan, "goal source" if legacy else "goal source brief", "items anchors bindings")
     words(plan["goal"])
     words(plan["source"])
@@ -117,22 +152,51 @@ def start(plan, *, legacy=False, replay=False):
     for key, item in items.items():
         token(key)
         validate_item(item)
+        if not tracked and item.get("after"):
+            item["_legacy_line"] = True
     order(items)
     state = dict(plan, items=items)
     if replay:
         state["prior_record"] = True
     if not replay and "anchors" in plan:
+        if tracked and len(plan["anchors"]) > 1 and plan.get("bindings") is None:
+            require(len(requirements.obligations(items)) <= len(plan["anchors"]),
+                    "多段原文中有一段对应多项，请用 bindings 明确每项的段号")
         state["bindings"] = requirements.initial(items, plan["anchors"], plan.get("bindings"))
+    if tracked and "anchors" in plan:
+        agreement = facts.Agreement.read(state)
+        agreement.distinct()
+        state["_facts"] = facts.Facts(agreement, literal=literal)
     return state
 
 
-def protected(items, first):
-    pending = [k for k, v in items.items() if k == first or v["kind"] == "risk"]
+def live_routes(items, ordered):
+    """Project the validated DAG onto work that can still reach its goal.
+
+    No urgency flows from a completed, retired or blocked goal. A hard input
+    must be achievable, while a retired ordering constraint is already settled.
+    """
+    live = set()
+    for k in ordered:
+        row = items[k]
+        if operations.blocked(row):
+            continue
+        if all(d in live or items[d].get("state") == "pass" for d in row.get("needs", ())) and all(
+            d in live or items[d].get("state") in ("pass", "withdraw") for d in row.get("after", ())
+        ):
+            live.add(k)
+    return live
+
+
+def protected(items, first, live=None, *, include_risk=True):
+    """A risk influences advice. Only an explicit user priority can restrict choice."""
+    pending = [k for k, v in items.items() if k == first or (include_risk and v["kind"] == "risk")]
     result = set()
     while pending:
         key = pending.pop()
         if (
             key not in result
+            and (live is None or key in live)
             and items[key].get("state") not in ("withdraw", "pass")
             and not operations.blocked(items[key])
         ):
@@ -146,6 +210,12 @@ def candidates(state):
     remaining = [
         k for k in order(items, first) if items[k].get("state") not in ("pass", "withdraw")
     ]
+    # Old journal entries were authorized with the original traversal. Replay
+    # those decisions as recorded, then recompute the live graph at handoff.
+    live = None
+    if "_facts" in state or "_schema" not in state:
+        live = live_routes(items, remaining)
+        remaining = order(items, first, live=live) + [k for k in remaining if k not in live]
     # A cancelled prerequisite cannot stand in for a verified one. "after" is order only.
     ready = [
         k
@@ -154,20 +224,33 @@ def candidates(state):
         and not set(edges(items[k])).intersection(remaining)
         and all(items[d].get("state") == "pass" for d in items[k].get("needs", []))
     ]
-    urgent = protected(items, first)
+    urgent = protected(items, first, live)
     ready.sort(
-        key=lambda k: policy.defer(stalled=items[k].get("state") == "stalled", urgent=k in urgent)
+        key=lambda k: (
+            live is not None and k not in urgent,
+            policy.defer(stalled=items[k].get("state") == "stalled", urgent=k in urgent),
+        )
     )
-    return remaining, ready, urgent
+    return remaining, ready, live
+
+
+def available(state, ready, live):
+    first = state.get("first")
+    if not first:
+        return ready
+    items = state["items"]
+    priority = protected(items, first, live, include_risk=False)
+    return [k for k in ready if policy.can_switch(ready=True, reserved=bool(priority) and k not in priority)]
 
 
 def decision(state):
     items = state["items"]
-    remaining, ready, _ = candidates(state)
+    remaining, ready, live = candidates(state)
     if not state.get("_v14") and not state.get("prior_record"):
         remaining.extend(operations.cancelled_pending(state))
     attempt = state.get("attempt")
-    selected = attempt["id"] if attempt else next(iter(ready), None)
+    choices = available(state, ready, live)
+    selected = attempt["id"] if attempt else next(iter(choices), None)
     action = policy.choose(
         paused=bool(state.get("paused")),
         pending=bool(attempt),
@@ -181,9 +264,9 @@ def decision(state):
     reason = {
         "pause": "本次已暂停，不开始新操作",
         "inspect": "已有尝试，先查实际结果，不能直接重做",
-        "change": "上次没有新证据，换验证方法或核实阻碍",
+        "change": "上次没有新证据。核实阻碍后判断是否重试、换方法或先做其他事项",
         "review": "用 --scan 重读原要求和补充，逐段核实交付，漏项先补回",
-        "deliver": "承诺已经核验，不追加可选工作",
+        "deliver": "上次验收已核对全部承诺。此后如有变化，请重开受影响的事项复验",
         "blocked": "尚有受阻项，保留恢复条件并交付能用的部分",
     }
     if action == "review" and historical_verdict(state):
@@ -204,7 +287,12 @@ def decision(state):
         reason=reason[action],
         next=selected,
         complete=action == "deliver",
-        alternative=next((k for k in ready if selected and k != selected), None),
+        available=choices if action in ("work", "change") else [],
+        alternative=(
+            next((k for k in choices if k != selected), None)
+            if action in ("work", "change")
+            else None
+        ),
         remaining=remaining,
         blocked=[
             k
@@ -213,6 +301,14 @@ def decision(state):
             or any(items[d].get("state") == "withdraw" for d in items[k].get("needs", []))
         ],
         ideas=[k for k in items if items[k]["kind"] == "idea"],
+    )
+
+
+def local_rebuild(state, key, build):
+    return (
+        "_facts" in state
+        and state["items"][key].get("output") != "result"
+        and state["_facts"].local_rebuild(key, build)
     )
 
 
@@ -231,9 +327,17 @@ def _next_step(state, key):
         reason += "。原操作未标版本，此次省略 build" if not saved else "。用原版本 " + saved
         if target.prior(row):
             reason += "。只结清旧请求，当前目标仍需单独验收"
+        elif local_rebuild(state, key, saved):
+            reason = "已确认本地操作执行过。可回读，或省略 verify 重新执行本地操作，不能改成外部提交"
         return step, reason, False
     missing = requirements.unbound(state)
     if missing:
+        if requirements.pending_message(state, missing[0]):
+            return (
+                dict(part=missing[0]),
+                f"第 {missing[0]} 段尚未确定用途。先读原话，核实它对应的事项和动作，再逐项登记",
+                False,
+            )
         return (
             dict(op="add", origin="gap", part=missing[0]),
             f"原文第 {missing[0]} 段尚未登记。先核对并补齐，不能提交",
@@ -251,16 +355,23 @@ def _next_step(state, key):
             )
     if version:
         step["build"] = version
-        if operations.known(row, version):
+        if operations.known(row, version) and not local_rebuild(state, key, version):
             step["verify"] = True
             return step, "该版本已有结果。只读核实，不要再次提交", False
+    if (
+        "_facts" in state
+        and row.get("output") == "result"
+        and state["_facts"].agreement.aliases(key)
+    ):
+        step["mode"] = "read"
+        return step, "同一原文和结果存在多个编号，请只读核实原操作，不能重新提交", target.required
     reason = "现在交付会缺少 " + row["accept"]
     if row.get("state") == "stalled":
-        reason = "上次没有新证据，换验证方法或核实阻碍"
+        reason = "上次没有新证据。核实阻碍后判断是否重试、换方法或先做其他事项"
     elif "verified_prior" in row:
         reason = "旧请求已核实。当前目标仍待交付，请核对本次 build"
     if row.get("applied_builds") or row.get("observed_builds"):
-        reason += "。已知结果的同版操作用 verify:true 回读"
+        reason += "。同版提交已有结果时用 verify:true 回读"
     return step, reason, target.required
 
 
@@ -271,6 +382,9 @@ def preview(state, view):
     key = view["next"]
     row = state["items"][key]
     step, reason, needs_build = _next_step(state, key)
+    if "op" not in step:
+        view["reason"] = reason
+        return  # The original needs an interpretation, not a guessed write.
     probe = dict(step)
     if step["op"] == "try":
         if needs_build and "build" not in probe:
@@ -278,12 +392,12 @@ def preview(state, view):
             while operations.known(row, candidate):
                 candidate += "_"
             probe["build"] = candidate
-        # Use a fresh method name even if a prior comparison used an anagram.
-        seen = [len(m) for m, _, _ in row.get("tried", [])]
-        for source in ("applied_builds", "observed_builds"):
-            seen.extend(len(m) for m in row.get(source, {}).values())
-        seen.append(len(row.get("submitted_method") or ""))
-        probe.update(method="x" * (max(seen) + 1), why="preview", yes="continue", no="investigate")
+        method = "preview"
+        if probe.get("verify"):
+            prior = row.get("submitted_method") or row.get("observed_builds", {}).get(probe.get("build"))
+            if method == prior:
+                method = "readback"
+        probe.update(method=method)
     elif step["op"] == "add":
         n = 1
         while f"gap{n}" in state["items"]:
@@ -296,12 +410,21 @@ def preview(state, view):
             reason="preview only",
         )
     else:
-        probe["evidence"] = "preview version conflict"
+        probe["evidence"] = "preview change"
+        if "part" in probe:
+            probe["anchors"] = state["anchors"]
     try:
-        apply_checked(deepcopy(state), probe)
+        apply_checked(state.copy() if "_facts" in state else deepcopy(state), probe)
     except Stop as exc:
+        if "part" in step and step["op"] in ("withdraw", "reopen", "add"):
+            view["reason"] = f"第 {step['part']} 段需要对照原文确认，尚未执行。{exc}"
+            return
         raise Stop(f"无法登记建议步骤 {key}。进度未改变，请核对规则。{exc}") from exc
     view.update(next_step=step, reason=reason)
+    if step.get("verify") and not artifacts.Target.for_item(state["items"], key).prior(row):
+        if local_rebuild(state, key, step.get("build")):
+            view.pop("verify_only", None)
+            view["local_retry"] = True
     if needs_build:
         view["build_required"] = True
 
@@ -363,6 +486,8 @@ def add(state, event, historical):
             invalidate(items, target, event["source"])
             items[target].setdefault("needs", []).append(key)
     items[key] = dict(item, origin=origin, source=event["source"])
+    if "_schema" in state and "_facts" not in state and item.get("after"):
+        items[key]["_legacy_line"] = True
     if origin == "bug":
         items[key]["parent"] = parent
     order(items)
@@ -396,7 +521,6 @@ def invalidate(items, key, evidence, *, explicit=False, keep_trials=False, resum
             ):
                 row.pop(name, None)
             if not keep_trials:
-                row.pop("tried", None)
                 row.pop("observed", None)
             row.update(state="open", evidence=evidence)
         pending.extend(k for k, v in items.items() if current in v.get("needs", []))
@@ -405,8 +529,13 @@ def invalidate(items, key, evidence, *, explicit=False, keep_trials=False, resum
 def change_scope(state, key, proof, withdraw):
     items = state["items"]
     row = items[key]
-    if not withdraw and row.get("state") == "block" and "pending" not in row:
-        # A changed work condition, not recovered receipt access, resets retry eligibility.
+    if (
+        "_facts" not in state
+        and not withdraw
+        and row.get("state") == "block"
+        and "pending" not in row
+    ):
+        # Pre-17 records stored the retry budget in a disposable task row.
         row.pop("misses", None)
     receipt = not withdraw and row.get("state") == "block" and "pending" in row
     invalidate(items, key, proof, explicit=True, resume_receipt=receipt)
@@ -516,24 +645,29 @@ def historical_verdict(state):
     return "bindings" not in state and isinstance(state.get("review"), (str, list))
 
 
-def begin(state, e, pick, historical, *, replay=False):
-    fields(e, "op id method why yes no", "build full instead lesson change verify mode")
-    words(e["why"])
-    key = token(e["id"])
-    if not historical and key != pick["next"]:
-        _, ready, urgent = candidates(state)
-        require(
-            policy.can_switch(
-                ready=key in ready, urgent=pick["next"] in urgent, explained="instead" in e
-            ),
-            "请先处理优先或前置事项。改做独立事项时用 instead 说明取舍",
-        )
-        words(e["instead"])
-    item = state["items"][key]
-    require(
-        historical or signature(e["yes"]) != signature(e["no"]),
-        "两种结果都不会改变决定，跳过这次投入",
+def identify(state, attempt):
+    key = attempt["id"]
+    return facts.Attempt(
+        key,
+        signature(attempt["method"], legacy=True),
+        version(attempt),
+        attempt.get("full", False),
+        operations.intent(state["items"][key], attempt).value,
     )
+
+
+def begin(state, e, pick, historical, *, replay=False):
+    fields(e, "op id method", "why yes no build full instead lesson change verify mode")
+    key = token(e["id"])
+    if not historical:
+        require(key in pick["available"], "该项受阻、依赖未满足或用户已指定优先事项")
+    item = state["items"][key]
+    for name in ("why", "instead", "change", "yes", "no"):
+        if name in e:
+            words(e[name])
+    if "yes" in e and "no" in e:
+        require(historical or signature(e["yes"]) != signature(e["no"]),
+                "两个后续动作相同。无需分支时可省略 yes 和 no")
     full = e.get("full", False)
     require(type(full) is bool, "full 只能是布尔值")
     build = version(e)
@@ -554,7 +688,16 @@ def begin(state, e, pick, historical, *, replay=False):
                 or not requirements.unbound(state),
                 "原文仍有未登记的条件。先用 add 补齐，期间只核实已有结果，不提交",
             )
-        operations.begin(item, e, build, method, legacy=state.get("_v15", False))
+        if "_facts" in state:
+            state["_facts"].authorize(identify(state, e))
+        operations.begin(
+            item,
+            e,
+            build,
+            method,
+            legacy=state.get("_v15", False),
+            local_rebuild=not prior and local_rebuild(state, key, build),
+        )
 
     if not historical and not prior:
         if replay:
@@ -578,25 +721,8 @@ def begin(state, e, pick, historical, *, replay=False):
             ),
             "先用同版代表样本验证，再扩大投入。独立回读时样本和全量都要加 verify:true",
         )
-    if not historical and item.get("state") == "stalled":
-        for previous, target, large in item.get("tried", []):
-            if (
-                (target, large) == (build, full)
-                and sorted(previous) == sorted(method)
-                and previous != method
-            ):
-                require(
-                    "change" in e
-                    and signature(e["change"]) not in (previous, method)
-                    and len(signature(e["change"])) >= 5,
-                    "上次没有进展。顺序确实会改变结果时用 change 写明区别，否则改用新样本",
-                )
-    identity = [method, build, full]
-    require(
-        historical or identity not in item.get("tried", []),
-        "相同版本已试过此方法，请更换验证途径或核实输入变化",
-    )
-    item.setdefault("tried", []).append(identity)
+    # A method label cannot tell us whether an ordinary retry will be useful.
+    # Submission receipts were checked above, independently of this label.
     if "lesson" in e:
         item["lesson"] = e["lesson"]
     state["attempt"] = e
@@ -625,8 +751,34 @@ def incompatible(items, row, build, *, strict=False, required=False):
     return any(not compatible(items[key], build, required) for key in parents)
 
 
+def resolving(state, event):
+    if event.get("op") in ("progress", "sample", "pass", "stalled"):
+        attempt = operations.parked_receipt(state, event) or state.get("attempt")
+        if attempt:
+            return identify(state, attempt)
+
+
 def apply_checked(state, event):
-    """Check the concrete write before it can enter the ledger. Old entries remain readable."""
+    """New writes and replay commit the same transition, or leave the input untouched."""
+    require(isinstance(event, dict) and isinstance(event.get("op"), str), "缺少 op 操作")
+    book = state.get("_facts")
+    if book is None:
+        return transition(state, event)
+    trial = deepcopy(state)
+    for decision_event in requirements.expand(book, event):
+        action = resolving(trial, decision_event)
+        change = deepcopy(decision_event)
+        change.pop("literal", None)
+        transition(trial, change)
+        if decision_event["op"] == "try":
+            action = identify(trial, decision_event)
+        trial["_facts"] = trial["_facts"].advance(trial, decision_event, action, identify)
+    state.clear()
+    state.update(trial)
+
+
+def transition(state, event):
+    """Check the concrete command, including earlier versions of stored events."""
     before = {
         key: (row["accept"], row.get("resume") if row.get("state") == "block" else None)
         for key, row in state["items"].items()
@@ -681,6 +833,8 @@ def apply_checked(state, event):
 def check_view(state, result):
     """Validate the public answer against raw commitments, including read-only recovery."""
     rows = state["items"]
+    if "_facts" in state:
+        state["_facts"].check(state, identify)
     if isinstance(state.get("review"), list):
         requirements.verify(rows, state.get("anchors"), state["review"], state.get("bindings"))
     for key, accept in state.get("brief", {}).items():
@@ -725,7 +879,7 @@ def check_view(state, result):
 
     require(set(result["remaining"]) == outstanding, "待办与原承诺不符，请核对历史记录")
     action = result["action"]
-    proposed = {result.get("alternative")}
+    proposed = {result.get("alternative"), *result.get("available", ())}
     if action in ("work", "change"):
         proposed.add(result["next"])
     require(
@@ -765,6 +919,13 @@ def update(state, e, *, historical=False, replay=False):
         state["paused"] = e["evidence"] if op == "pause" else ""
         return
     attempt = parked or state.get("attempt")
+    if op == "adopt" and "part" in e:
+        fields(e, "op id part anchors evidence")
+        token(e["id"])
+        words(e["evidence"])
+        requirements.attach_history(state, e)
+        state.pop("review", None)
+        return
     if op == "adopt" and "bindings" in e:
         fields(e, "op bindings anchors prior")
         require(
@@ -848,8 +1009,6 @@ def update(state, e, *, historical=False, replay=False):
                 if "bindings" not in state:
                     state["bindings"] = requirements.initial(items, e["anchors"])
             requirements.verify(items, e["anchors"], e["audit"], state.get("bindings"))
-            if not (replay or state.get("_v14") or state.get("_v15")):
-                artifacts.check_merged_files(items, e["audit"])
             review = e["audit"]
         require(
             artifacts.final_files(items, e.get("files", [])),
@@ -871,7 +1030,11 @@ def update(state, e, *, historical=False, replay=False):
             state["bindings"] = requirements.initial(items, state["anchors"])
         if "bindings" in state:
             change = e
-            e = {k: v for k, v in e.items() if k not in ("part", "anchors", "restates")}
+            e = {
+                k: v
+                for k, v in e.items()
+                if k not in ("part", "anchors", "restates", "joins", "also")
+            }
         elif op == "withdraw" or restoring or e.get("origin") == "request":
             raise Stop("旧记录缺少原文。请先用 adopt 提供 request 和 bindings")
     elif op == "withdraw" or (op == "add" and e.get("origin") == "request"):
@@ -968,6 +1131,11 @@ def update(state, e, *, historical=False, replay=False):
                     version(attempt),
                     signature(attempt["method"]),
                     legacy=state.get("_v15", False),
+                    refused_before=(
+                        state["_facts"].budget(identify(state, attempt)) != facts.Budget.fresh
+                        if "_facts" in state and e.get("effect") == "absent"
+                        else None
+                    ),
                 ):
                     op = "stalled"
             elif attempt.get("interrupted"):
@@ -1029,28 +1197,32 @@ def update(state, e, *, historical=False, replay=False):
                     note = signature(e[response])
                     lesson = row["lesson"]
                     require(
-                        len(note) >= 5
-                        and note not in ("不适用本次任务", "本次任务不适用", "已经检查通过")
-                        and note not in {signature(lesson[k]) for k in ("check", "verify", "when")},
-                        "需说明实际结果或排除依据，不能照抄检查",
+                        note not in {signature(lesson[k]) for k in ("check", "verify", "when")},
+                        "请记录这次做了什么或不适用的原因，不能照抄检查",
                     )
                     row[response] = e[response]
-                else:
-                    require(not answers, "本次未推荐经验，请将实际结果写入 evidence")
+                elif answers:
+                    require(answers == {"applied"}, "没有选定的经验，请把实际结果写入 evidence")
+                    words(e["applied"])
+                    row["applied"] = e["applied"]
                 if artifacts.requires_file(row):
                     require(e.get("files"), "文件交付必须通过 --file 读取实际验收文件")
                 if prior:
                     # Keep the receipt and the original evidence in history. Never transfer
                     # the old files, versions or acceptance to the outstanding target.
+                    if "_facts" in state and e.get("files"):
+                        state["_facts"].verify_prior(items, key, version(attempt), e)
                     row["verified_prior"] = version(attempt)
                     op = "progress"
                 elif "files" in e:
                     require(version(attempt), "请标出实际验收版本")
                     if not replay:
-                        artifacts.check_files(items, row, e["files"], e.get("derived"))
+                        artifacts.check_files(
+                            items, row, e["files"], e.get("derived"), legacy="_facts" not in state
+                        )
                     if "derived" in e:
                         row["derived"] = e["derived"]
-                    artifacts.record_files(items, key, e["files"])
+                    row["files"] = e["files"]
                     if row.get("output") == "result" and not (
                         replay or state.get("_v14") or state.get("_v15")
                     ):

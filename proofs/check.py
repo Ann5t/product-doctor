@@ -35,7 +35,7 @@ RULES = {
     "choose": "paused pending ready stalled reviewed unfinished",
     "permits": "action op",
     "compatible": "passed versioned same required",
-    "can_switch": "ready urgent explained",
+    "can_switch": "ready reserved",
     "defer": "stalled urgent",
     "prior": "due required versioned conflict",
     "scale": "full versioned sample_matches",
@@ -52,6 +52,14 @@ THEOREMS = (
     "Operations.readOnly",
     "Operations.checked",
     "Operations.canSample",
+    "Continuity.unchangedByOther",
+    "Continuity.cannotForgetSuccess",
+    "Continuity.noThirdAttempt",
+    "Continuity.oldCannotGovern",
+    "Continuity.laterControls",
+    "Continuity.repeatedOrder",
+    "Continuity.bindingRole",
+    "Continuity.retryOnce",
     "checked_reachability",
     "checked_progress",
     "Graph.commandCoverage",
@@ -84,6 +92,48 @@ COVERAGE = {
     "copyHistory": 32,
     "repeatedTerms": 8,
     "changeWindow": 8,
+    "frontier": 165,
+    "manifests": 32,
+    "occurrences": 16,
+    "intake": 16,
+    "correspondence": 32,
+    "messages": 16,
+    "witnesses": 16,
+    "propagation": 16,
+    "pairedDeliveries": 32,
+    "chronology": 16,
+    "upgradeDecisions": 8,
+    "firstFiles": 16,
+    "boundaries": 16,
+    "sources": 16,
+    "distribution": 16,
+    "gaps": 16,
+    "routes": 16,
+    "newOrders": 16,
+    "filings": 16,
+    "derivative": 32,
+    "targets": 16,
+    "jointOrders": 16,
+    "variantSets": 32,
+    "renewed": 16,
+    "scopeBindings": 16,
+    "regenerations": 16,
+    "delayedChanges": 16,
+    "coherent": 16,
+    "reaffirmed": 16,
+    "predecessors": 16,
+    "additionalCopies": 16,
+    "mixedOrders": 16,
+    "sameRecipients": 16,
+    "manyPlaces": 32,
+    "repairNames": 32,
+    "otherFiles": 16,
+    "initialPlaces": 16,
+    "sourceDeliveries": 32,
+    "distinctVerbs": 16,
+    "addedTerms": 16,
+    "historicalFiles": 16,
+    "sharedDirectives": 16,
     "copies": 4,
     "retry": 32,
     "late": 2,
@@ -95,10 +145,16 @@ INPUTS = (
     "scripts/acceptance.py",
     "scripts/artifacts.py",
     "scripts/progress.py",
+    "scripts/lessons.py",
     "scripts/history.py",
+    "scripts/migration.py",
+    "scripts/facts.py",
+    "scripts/locations.py",
     "proofs/check.py",
     "proofs/Policy.lean",
     "proofs/Operations.lean",
+    "proofs/Continuity.lean",
+    "proofs/continuity.py",
     "proofs/Graph.lean",
     "proofs/graph.py",
     "proofs/changes.py",
@@ -153,6 +209,47 @@ def check_projection(progress, answer, *, paused, pending, ready, stalled, revie
     view = progress.summary("check", 1, state)
     if view["action"] != answer:
         raise ValueError(f"CLI reported {view['action']} for {state}, rule returned {answer}")
+
+
+def continuity_certificate(facts):
+    """Both the actual reduction and the actual gate come from the shipped module."""
+    rows = ["def step : Budget → Impact → Budget"]
+    for budget, impact in itertools.product(facts.Budget, facts.Impact):
+        answer = facts.accumulate(budget, impact)
+        if type(answer) is not facts.Budget:
+            raise ValueError("invalid budget transition")
+        rows.append(f"  | .{budget.name}, .{impact.name} => .{answer.name}")
+    rows.append("def allowed : Budget → Bool")
+    for budget in facts.Budget:
+        rows.append(f"  | .{budget.name} => {literal('Bool', facts.may_submit(budget))}")
+    rows.append("def scopeStep : Bool → Bool → Directive → Option Bool")
+    for old, earlier, directive in itertools.product(
+        (False, True), (False, True), ("record", "withdraw", "restore", "link")
+    ):
+        answer = facts.scope_step(old, earlier, directive)
+        value = "none" if answer is None else "some " + literal("Bool", answer)
+        rows.append(
+            f"  | {literal('Bool', old)}, {literal('Bool', earlier)}, .{directive} => {value}"
+        )
+    rows.append("def canRepeat : Origin → Bool → Bool → Bool → Bool")
+    for origin in ("brief", "request", "gap", "bug", "idea"):
+        for accepted, withdrawn, whole in itertools.product((False, True), repeat=3):
+            actual = facts.permits_repeat(
+                origin, accepted=accepted, withdrawn=withdrawn, whole=whole
+            )
+            inputs = ", ".join(literal("Bool", value) for value in (accepted, withdrawn, whole))
+            rows.append(f"  | .{origin}, {inputs} => {literal('Bool', actual)}")
+    rows.append("def claim : Direction → Bool → Role → Bool")
+    for direction, owner, role in itertools.product(
+        ("withdraw", "reopen", "restate"),
+        (False, True),
+        ("withdraw", "reopen", "add", "restate", "record"),
+    ):
+        answer = facts.requirements.coherent_claim(direction, owner, role)
+        rows.append(
+            f"  | .{direction}, {literal('Bool', owner)}, .{role} => {literal('Bool', answer)}"
+        )
+    return "\n".join(rows)
 
 
 def operation_certificate(ops):
@@ -214,6 +311,7 @@ def certificate(acceptance, progress):
         for name in (
             "Policy.lean",
             "Operations.lean",
+            "Continuity.lean",
             "Graph.lean",
             "Records.lean",
             "Histories.lean",
@@ -223,6 +321,10 @@ def certificate(acceptance, progress):
     if source.count(marker) != 1:
         raise ValueError("missing production transition table")
     source = source.replace(marker, operation_certificate(acceptance.operations))
+    marker = "-- @production-budget"
+    if source.count(marker) != 1:
+        raise ValueError("missing production budget table")
+    source = source.replace(marker, continuity_certificate(acceptance.facts))
     lines = [source, "namespace Doctor", "set_option maxHeartbeats 2000000"]
     count = 0
     public = {k for k, v in vars(policy).items() if not k.startswith("_") and callable(v)}

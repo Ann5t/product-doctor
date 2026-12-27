@@ -1,6 +1,7 @@
 """Change one input at a time, exercising the same ledger used by progress.py."""
 
 import os
+from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,11 +11,29 @@ from proofs.histories import plan, result
 from proofs.records import BITS, attempt
 
 
+@contextmanager
+def isolated_workspace():
+    """Only a fresh workspace owns the right to write synthetic histories."""
+    with TemporaryDirectory() as folder:
+        root = Path(folder) / "workspace"
+        root.mkdir()
+        home = str(Path(folder) / "user")
+        with patch.dict(os.environ, CODEX_HOME=home), patch.object(Task, "sandbox", home):
+            yield root
+
+
 class Task:
+    sandbox = None
+
     def __init__(self, p, root, name, initial):
-        self.ledger, self.stop = p.ledger, p.Stop
+        self._ledger, self.stop = p.ledger, p.Stop
         self.root, self.name = root, name
-        self.view = p.ledger(root, name, 0, initial)
+        self.view = self.ledger(root, name, 0, initial)
+
+    def ledger(self, root, *args, **kwargs):
+        if not self.sandbox or self.sandbox != os.environ.get("CODEX_HOME"):
+            raise RuntimeError("Run the scenario inside isolated_workspace()")
+        return self._ledger(root, *args, **kwargs)
 
     def send(self, *events, paths=()):
         for event in events:
@@ -23,10 +42,10 @@ class Task:
             self.view = self.ledger(self.root, self.name, self.view["rev"], event, paths=paths)
         return self.view
 
-    def accepts(self, event):
+    def accepts(self, event, *, paths=()):
         before = self.ledger(self.root, self.name)
         try:
-            self.send(event)
+            self.send(event, paths=paths)
         except self.stop:
             if self.ledger(self.root, self.name) != before:
                 raise ValueError("rejected event changed the previous decision")
@@ -187,6 +206,49 @@ def reports(p, root):
 
 
 def changes(p):
+    from proofs.continuity import (
+        added_terms,
+        additional_copies,
+        annotations,
+        boundaries,
+        chronology,
+        coherent,
+        concurrent_orders,
+        correspondence,
+        delayed_changes,
+        derivative,
+        distinct_verbs,
+        distribution,
+        first_files,
+        gaps,
+        historical_files,
+        initial_places,
+        intake,
+        manifest_histories,
+        many_places,
+        messages,
+        mixed_orders,
+        new_orders,
+        occurrences,
+        other_files,
+        paired_deliveries,
+        predecessors,
+        propagation,
+        reaffirmed,
+        regenerations,
+        renewed,
+        repair_names,
+        routes,
+        same_recipients,
+        scoped,
+        shared_directives,
+        source_deliveries,
+        sources,
+        targets,
+        upgrade_decisions,
+        variant_sets,
+        witnesses,
+    )
     from proofs.contracts import (
         alignments,
         batches,
@@ -206,12 +268,7 @@ def changes(p):
         sample_purpose,
     )
 
-    with (
-        TemporaryDirectory() as folder,
-        patch.dict(os.environ, CODEX_HOME=str(Path(folder) / "user")),
-    ):
-        root = Path(folder) / "workspace"
-        root.mkdir()
+    with isolated_workspace() as root:
         for label, cases in (
             ("impact", impacts),
             ("parts", clauses),
@@ -236,5 +293,46 @@ def changes(p):
             ("copyHistory", copy_history),
             ("repeatedTerms", repeated_terms),
             ("changeWindow", change_window),
+            ("manifests", manifest_histories),
+            ("occurrences", occurrences),
+            ("intake", intake),
+            ("correspondence", correspondence),
+            ("messages", messages),
+            ("witnesses", witnesses),
+            ("propagation", propagation),
+            ("pairedDeliveries", paired_deliveries),
+            ("chronology", chronology),
+            ("upgradeDecisions", upgrade_decisions),
+            ("firstFiles", first_files),
+            ("boundaries", boundaries),
+            ("sources", sources),
+            ("distribution", distribution),
+            ("gaps", gaps),
+            ("routes", routes),
+            ("newOrders", new_orders),
+            ("filings", annotations),
+            ("derivative", derivative),
+            ("targets", targets),
+            ("jointOrders", concurrent_orders),
+            ("variantSets", variant_sets),
+            ("renewed", renewed),
+            ("scopeBindings", scoped),
+            ("regenerations", regenerations),
+            ("delayedChanges", delayed_changes),
+            ("coherent", coherent),
+            ("reaffirmed", reaffirmed),
+            ("predecessors", predecessors),
+            ("additionalCopies", additional_copies),
+            ("mixedOrders", mixed_orders),
+            ("sameRecipients", same_recipients),
+            ("manyPlaces", many_places),
+            ("repairNames", repair_names),
+            ("otherFiles", other_files),
+            ("initialPlaces", initial_places),
+            ("sourceDeliveries", source_deliveries),
+            ("distinctVerbs", distinct_verbs),
+            ("addedTerms", added_terms),
+            ("historicalFiles", historical_files),
+            ("sharedDirectives", shared_directives),
         ):
             yield label, list(cases(Task, p, root))

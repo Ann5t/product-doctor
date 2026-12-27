@@ -10,48 +10,42 @@ from contextlib import closing
 from pathlib import Path
 
 if __package__:
-    from . import history as history_rules, lessons, requirements
-    from .artifacts import receipts, requires_file
+    from . import history as history_rules
+    from . import lessons, locations, migration, requirements
     from . import verified_push as vcs
     from .acceptance import (
         Stop,
-        apply_checked,
         check_view,
-        preview,
         decision,
-        require,
         historical_verdict,
+        preview,
+        require,
         start,
         token,
     )
+    from .artifacts import receipts, requires_file
+    from .history import advance as apply_checked
+    from .migration import unique
 else:
     import history as history_rules
     import lessons
+    import locations
+    import migration
     import requirements
-    from artifacts import receipts, requires_file
     import verified_push as vcs
     from acceptance import (
         Stop,
-        apply_checked,
         check_view,
-        preview,
         decision,
-        require,
         historical_verdict,
+        preview,
+        require,
         start,
         token,
     )
-
-
-def suggestion(state, key, method=""):
-    row = state["items"][key]
-    if row.get("lesson"):
-        return row["lesson"]
-    matched = lessons.matches(row["accept"] + " " + method, limit=1)
-    if not matched and row.get("output") == "file":
-        # A file is a user-facing delivery, even when its title is only a filename.
-        matched = lessons.matches("按已定范围交付", limit=1)
-    return next(iter(matched), None)
+    from artifacts import receipts, requires_file
+    from history import advance as apply_checked
+    from migration import unique
 
 
 def summary(name, rev, state, detail=False, *, registered=False):
@@ -88,19 +82,25 @@ def summary(name, rev, state, detail=False, *, registered=False):
             else "已登记尝试。尚未执行时做一次，已发出时先查结果"
         )
     if view["action"] in ("inspect", "work", "change"):
-        candidate = (
-            state["items"][view["next"]].get("lesson")
-            if view["action"] == "inspect"
-            else suggestion(state, view["next"])
-        )
-        if candidate:
-            view["lesson"] = candidate
+        chosen = rows[view["next"]].get("lesson")
+        if chosen:
+            view["lesson"] = chosen
+        elif view["action"] != "inspect":
+            view["lesson_index"] = "python -B scripts/lessons.py"
+    if state.get("_legacy_parts"):
+        view["legacy_parts"] = "复用原段号，请在 --scan 时加 --legacy-parts"
     if view["next"]:
         row = state["items"][view["next"]]
+        if "_facts" in state:
+            view.update(state["_facts"].guidance(view["next"]))
         if row.get("output"):
             view["output"] = row["output"]
         if requires_file(row):
             view["file_required"] = True
+        if row.get("expected_files"):
+            view["expected_files"] = row["expected_files"]
+        if row.get("expected_variants"):
+            view["expected_variants"] = row["expected_variants"]
         if (state.get("attempt") or {}).get("interrupted"):
             view["confirm_effect"] = True
         if "verify_only" in row:
@@ -123,6 +123,8 @@ def summary(name, rev, state, detail=False, *, registered=False):
         if versions:
             view["needs_build"] = versions
     preview(state, view)
+    if state.get("_historical_review"):
+        view["historical_review"] = "沿用旧版复核结论，迁移没有重新验收或执行操作"
     if historical_verdict(state):
         view["historical_complete"] = not (
             view["remaining"] or state.get("attempt") or state.get("paused")
@@ -131,18 +133,25 @@ def summary(name, rev, state, detail=False, *, registered=False):
         view["legacy"] = "旧版记录。继续同一委托前用 adopt 核对原约定"
     if "anchors" in state:
         view["request_parts"] = len(state["anchors"])
+        if "_facts" in state and (not state["_facts"].literal or None in state["_facts"].literal):
+            view["source_note"] = "旧版记录缺少部分连接处摘要，须从原件核实。"
         if "bindings" in state:
             if detail or not state.get("review"):
                 view["bindings"] = state["bindings"]
             missing = requirements.unbound(state)
             if missing:
                 view["unbound_parts"] = missing
-                if view.get("next_step", {}).get("op") != "add" and view["action"] in (
+                if "part" not in view.get("next_step", {}) and view["action"] in (
                     "work",
                     "change",
                     "review",
                 ):
-                    view["reason"] += f"。原文第 {missing[0]} 段尚未登记，先核对并用 add 补漏"
+                    if requirements.pending_message(state, missing[0]):
+                        view["reason"] += (
+                            f"。第 {missing[0]} 段变更待查，已被后文取代的指令用 adopt 补记"
+                        )
+                    else:
+                        view["reason"] += f"。原文第 {missing[0]} 段尚未登记，先核对并用 add 补漏"
         else:
             view["legacy_bindings"] = "旧记录未预先关联原文。多段对应同一结果时先用 adopt 补录"
     elif state.get("review"):
@@ -152,11 +161,7 @@ def summary(name, rev, state, detail=False, *, registered=False):
         view.update(
             source=state["source"],
             items={
-                k: {
-                    f: v
-                    for f, v in row.items()
-                    if f not in ("tried", "observed", "misses", "separate_from")
-                }
+                k: {f: v for f, v in row.items() if f not in ("observed", "misses")}
                 for k, row in state["items"].items()
             },
         )
@@ -165,11 +170,6 @@ def summary(name, rev, state, detail=False, *, registered=False):
                 view[k] = state[k]
     check_view(state, view)
     return view
-
-
-def unique(pairs):
-    require(len(dict(pairs)) == len(pairs), "JSON 中有重复的字段或事项")
-    return dict(pairs)
 
 
 def normalized(path):
@@ -193,38 +193,27 @@ def common_dir(root):
     )
 
 
-def identity(folder):
-    """Renames of a worktree do not create a new Git database. Path reuse can."""
-    info = Path(folder).stat()
-    # Before Python 3.12 Windows exposed creation time as ctime. On Unix it can change.
-    birth = getattr(info, "st_birthtime_ns", info.st_ctime_ns if os.name == "nt" else 0)
-    return f"{info.st_dev}:{info.st_ino}:{birth}"
-
-
-def directory_key(path):
-    return f"dir:{identity(path)}:{path}"
-
-
 def project_keys(root):
     """Locate the repository and its current directories, including pre-init identities."""
     local = normalized(root)
     if not (root / ".git").exists():
-        return directory_key(local), {local: local}, None
+        primary, *older = locations.keys(local)
+        return primary, {local: local, **dict.fromkeys(older, local)}, None
     shared = common_dir(root)
-    primary = f"repo:{identity(shared)}:{shared}"
+    primary, *older = locations.keys(shared, "repo")
     paths = {
         normalized(row[9:])
         for row in git(root, "worktree", "list", "--porcelain", "-z").split("\0")
         if row.startswith("worktree ")
     }
     require(local in paths, "请核对所在工作树根目录")
-    aliases = {"git:" + shared: None}
+    aliases = {"git:" + shared: None, **dict.fromkeys(older)}
     for path in sorted(paths):
         if (Path(path) / ".git").exists():
             # Older releases used only the path. A task started before git init
             # is stronger evidence, since it is bound to the same directory too.
             aliases[path] = path
-            aliases[directory_key(path)] = path
+            aliases.update(dict.fromkeys(locations.keys(path), path))
     return primary, aliases, shared
 
 
@@ -256,6 +245,21 @@ def stored_keys(db, primary, aliases, shared, local, job):
     return known, True
 
 
+def prepare(state, event):
+    """Translate raw input once, preserving the reader’s selected check for replay."""
+    event = requirements.capture(
+        event, state is None, old=bool(state and state.get("_legacy_parts"))
+    )
+    if event.get("op") == "try" and "lesson_id" in event:
+        try:
+            event = dict(event)
+            rule = lessons.selected(lessons.catalog(), event.pop("lesson_id"))
+        except (ValueError, OSError) as exc:
+            raise Stop(f"请重新查看经验目录。{exc}") from exc
+        event = dict(event, lesson=rule)
+    return event
+
+
 def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
     """One append per revision. Resolve the project at the CLI, never from a project file."""
     root = Path(root).resolve()
@@ -269,7 +273,8 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
     # Authorization files may deliberately be readable but not writable.
     path = vcs.user_file("progress.sqlite3", directory="product-doctor-state")
     if write:
-        event = receipts(requirements.capture(event, rev == 0), paths)
+        require(isinstance(event, dict), "操作需要 JSON 对象")
+        event = receipts(event, paths)
         require(job and rev >= 0, "写入需要任务名和当前修订号")
         require(root not in path.resolve().parents, "请用项目目录，进度文件不能落进项目")
         if rev:
@@ -282,10 +287,13 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
     uri = path.as_uri() + ("?mode=rwc" if write else "?mode=ro")
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
         if write:
+            db.create_function("product_doctor_schema", 0, lambda: history_rules.SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS steps (
                 project TEXT, job TEXT, rev INTEGER, event TEXT NOT NULL,
                 PRIMARY KEY(project,job,rev)) WITHOUT ROWID""")
+        else:
+            db.execute("BEGIN")
         origins, unique_job = stored_keys(db, primary, aliases, shared, local, job)
         if history:
             # Recovery must remain usable even if this version cannot replay a saved decision.
@@ -304,7 +312,7 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 project TEXT, job TEXT, item TEXT, last_dir TEXT,
                 PRIMARY KEY (project,job,item)) WITHOUT ROWID""")
         locations, worktrees = {}, {}
-        tables = {n for (n,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        tables = migration.tables(db)
         if "workdirs" in tables:
             for origin in origins:
                 for name, folder in db.execute(
@@ -318,16 +326,12 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 ):
                     worktrees[origin, name, item] = folder
         tasks = {}
-        sql = "SELECT job,rev,event FROM steps WHERE project=?" + (" AND job=?" if job else "")
+        sql = "SELECT DISTINCT job FROM steps WHERE project=?" + (" AND job=?" if job else "")
         for origin in origins:
             args = [origin, job] if job else [origin]
-            for name, number, data in db.execute(sql + " ORDER BY job,rev", args):
-                entry = json.loads(data, object_pairs_hook=unique)
-                previous, state = tasks.get((origin, name), (0, None))
-                require(number == previous + 1, "进度记录不连续，请先核实")
-                tasks[origin, name] = number, history_rules.replay(state, entry)
-        for _, state in tasks.values():
-            history_rules.current(state)
+            for (name,) in db.execute(sql + " ORDER BY job", args):
+                number, state, _, _ = migration.load(db, origin, name, "snapshots" in tables)
+                tasks[origin, name] = number, state
 
         def view(origin, name, number, state):
             result = summary(
@@ -337,7 +341,7 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
                 detail=bool(job and not write),
                 registered=write and event.get("op") == "try",
             )
-            if origin != primary and not origin.startswith("dir:"):
+            if origin != primary and not origin.startswith(("dir:", "repo:")):
                 result["legacy_project"] = "旧记录只按目录定位，接续前核对是否为原项目"
             default = locations.get((origin, name), aliases.get(origin) or local)
             # Pauses and planning never transfer a request or its evidence.
@@ -353,16 +357,7 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
         current, state = tasks.get((project, job), (0, None))
         if write:
             require(rev == current, "进度已变或同名任务存在，请读回后再决定")
-            if (
-                state
-                and event.get("op") == "try"
-                and isinstance(event.get("id"), str)
-                and event["id"] in state["items"]
-                and isinstance(event.get("method"), str)
-            ):
-                rule = suggestion(state, event["id"], event["method"])
-                if rule:
-                    event = dict(event, lesson=rule)
+            event = prepare(state, event)
             data = json.dumps(dict(event, schema=history_rules.SCHEMA), ensure_ascii=False)
             if current:
                 apply_checked(state, event)
@@ -371,6 +366,8 @@ def ledger(root, job=None, rev=None, event=None, history=False, paths=()):
             # Preserve the origin of existing work when a pre-Git job is adopted.
             location = locations.get((project, job), aliases.get(project) or local)
             if unique_job and project != primary:
+                if "snapshots" in tables:
+                    migration.move_snapshot(db, project, job, primary)
                 for table in ("steps", "item_workdirs"):
                     db.execute(
                         f"UPDATE {table} SET project=? WHERE project=? AND job=?",
@@ -444,8 +441,12 @@ def main():
         action="store_true",
         help="只读原文并编号，不读取任何进度。来自 --request 或标准输入纯文本",
     )
+    parser.add_argument(
+        "--legacy-parts", action="store_true", help="沿用旧任务已登记的原文编号，仅用于 --scan"
+    )
     args = parser.parse_args()
     try:
+        require(not args.legacy_parts or args.scan, "--legacy-parts 仅用于读取旧段号")
         if args.scan:
             require(
                 not (args.job or args.file or args.brief),
@@ -456,7 +457,12 @@ def main():
                 if args.request
                 else sys.stdin.buffer.read().decode("utf-8-sig")
             )
-            print(json.dumps(dict(enumerate(requirements.parts(raw), 1)), ensure_ascii=False))
+            print(
+                json.dumps(
+                    dict(enumerate(requirements.parts(raw, old=args.legacy_parts), 1)),
+                    ensure_ascii=False,
+                )
+            )
             return
         if args.history or args.start or args.at is not None:
             require(args.job, "此操作需要任务名")

@@ -135,16 +135,15 @@ inductive TryOp where
   | run (r : Run) | record (outcome : Result) | offline | restore
 structure Cycle where
   active : Option Run := none
-  tried : List Run := []
   seen : List (Bool × Bool) := []
   sample : Option Bool := none
   closed : Bool := false
 
 def retryStep (s : Cycle) : TryOp → Option Cycle
   | .run r =>
-    if s.closed || s.active.isSome || s.tried.contains r ||
+    if s.closed || s.active.isSome ||
        (r.full && s.sample != some r.nextBuild) then none
-    else some {s with active := some r, tried := r :: s.tried}
+    else some {s with active := some r}
   | .offline => some {s with active := none, closed := true}
   | .restore => if s.closed then some {} else none
   | .record outcome => do

@@ -113,7 +113,7 @@ def observed(row, build, method):
             row.pop("last_effect")
 
 
-def begin(row, event, build, method, *, legacy=False):
+def begin(row, event, build, method, *, legacy=False, local_rebuild=False):
     if type(event.get("verify", False)) is not bool or (event.get("verify") and "mode" in event):
         raise Stop("verify 只能用布尔值，回读时不再指定 mode")
     requested = intent(row, event)
@@ -125,7 +125,13 @@ def begin(row, event, build, method, *, legacy=False):
         if build != row["verify_only"]:
             raise Stop("先核实原操作实际生效的版本，不能用新版本替代")
         previous = row["submitted_method"]
-    elif previous is not None:
+        if local_rebuild and requested == Signal.work:
+            # The receipt resolved local work. Keep the observation and file
+            # obligations, but there is no external submission awaiting readback.
+            current = Phase.idle
+            row.pop("verify_only")
+            row.pop("submitted_method")
+    elif previous is not None and not (local_rebuild and requested == Signal.work):
         current = Phase.due
     elif (
         not legacy
@@ -225,7 +231,7 @@ def record_effect(row, build, method, effect, evidence):
         row.setdefault("applied_builds", {})[build] = method
 
 
-def result(row, attempt, event, build, method, *, legacy=False):
+def result(row, attempt, event, build, method, *, legacy=False, refused_before=None):
     """Confirming a previous effect and accepting a new deliverable are distinct."""
     if "effect" in event:
         if event["op"] != "progress" or event["effect"] not in ("done", "absent"):
@@ -240,17 +246,13 @@ def result(row, attempt, event, build, method, *, legacy=False):
         # Knowing that nothing happened makes one retry safe. Repeating the same
         # unchanged attempt cannot be counted as progress indefinitely.
         identity = [method, build, attempt.get("full", False)]
-        # Losing access to the *receipt* may reset ordinary experiments. The
-        # negative response still belongs to the original submission.
-        tried = row.setdefault("tried", [])
-        misses = row.setdefault("misses", [])
-        stalled = not legacy and identity in misses
-        if not stalled and identity in tried:
-            tried.remove(identity)
-        if stalled and identity not in tried:
-            tried.append(identity)
-        if identity not in misses:
-            misses.append(identity)
+        if refused_before is None:  # Replay the historical rule without changing old decisions.
+            misses = row.setdefault("misses", [])
+            stalled = not legacy and identity in misses
+            if identity not in misses:
+                misses.append(identity)
+        else:
+            stalled = refused_before
     if target == Phase.due and signal == Signal.done:
         row["verify_only"] = build
         row["submitted_method"] = method

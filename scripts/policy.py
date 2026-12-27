@@ -52,8 +52,8 @@ def compatible(*, passed, versioned, same, required):
     return passed and (same if versioned else not required)
 
 
-def can_switch(*, ready, urgent, explained):
-    return ready and not urgent and explained
+def can_switch(*, ready, reserved):
+    return ready and not reserved
 
 
 def defer(*, stalled, urgent):

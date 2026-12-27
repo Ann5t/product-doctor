@@ -124,7 +124,7 @@ class AcceptanceTest(unittest.TestCase):
         self.assertTrue(self.send(finish("local", "download"))["complete"])
 
     def test_original_request_identifies_a_gap_neither_list_contains(self):
-        request = "发布更新并启用本机版本"
+        request = "发布更新。启用本机版本"
         start = dict(plan({"get": "可以下载"}), request=request)
         self.reject(dict(start, anchors=["copied"]))
         self.send(start, trial("get"), event("get"))
@@ -152,6 +152,36 @@ class AcceptanceTest(unittest.TestCase):
                 p.ledger(self.root, "work")
             self.assertEqual(p.ledger(self.root, "work", history=True), raw)
 
+    def test_old_numbering_survives_an_upgrade_without_splitting_new_requests(self):
+        raw = "备份和同步并更新本机。"
+        original = dict(plan({"a": "备份", "b": "同步", "c": "安装"}), request=raw)
+        entry = p.requirements.capture(original, True, old=True)
+        entry.pop("literal")
+        self.assertEqual(len(entry["anchors"]), 3)
+        self.assertEqual(p.requirements.parts(raw), [raw[:-1]])
+        self.seed_legacy([self.root], [dict(entry, schema=16)])
+        view = p.ledger(self.root, "work")
+        self.assertEqual(view["bindings"], dict(a=[1], b=[2], c=[3]))
+        self.assertIn("legacy_parts", view)
+        self.send(event("a", "withdraw", raw + "全部取消。", part=4, also={"b": 4, "c": 4}))
+        prior = p.ledger(self.root, "work")
+        self.assertEqual(set(prior["withdrawn"]), set("abc"))
+        self.assertEqual(prior["bindings"], dict(a=[1, 4], b=[2, 4], c=[3, 4]))
+
+    def test_one_source_location_can_hold_multiple_explicit_obligations(self):
+        request = "发布更新并启用本机版本"
+        self.assertEqual(p.requirements.parts(request), [request])
+        self.send(dict(plan({"get": "可以下载", "local": "启用本机"}), request=request))
+        self.send(trial("get"), event("get"))
+        download = dict(id="get", part=1, status="pass", build="r2", seen="已下载 r2")
+        check = dict(op="finish", request=request, audit=[download])
+        self.reject(check)
+        self.send(trial("local"), event("local"))
+        self.reject(check)
+        self.reject(dict(check, request="发布更新"))
+        checked = dict(check, audit=[download, dict(download, id="local", seen="本机读取新版")])
+        self.assertTrue(self.send(checked)["complete"])
+
     def test_recheck_includes_late_instructions_and_withdrawals(self):
         self.send(
             plan({"one": "打开"}),
@@ -173,10 +203,10 @@ class AcceptanceTest(unittest.TestCase):
 
     def test_one_correction_can_withdraw_and_replace_without_duplicating_the_source(self):
         change = "取消旧入口。换成导出。"
-        self.send(
-            plan({"old": "旧入口"}),
-            dict(op="withdraw", id="old", evidence="用户撤销", request=change),
-        )
+        self.send(plan({"old": "旧入口"}))
+        withdraw = dict(op="withdraw", id="old", evidence="用户撤销", request=change)
+        self.reject(withdraw)  # Multiple locations need a decision from the reader.
+        self.send(dict(withdraw, part=2))
         view = self.send(
             dict(
                 op="add",
@@ -185,6 +215,7 @@ class AcceptanceTest(unittest.TestCase):
                 source="新要求",
                 item={"accept": "导出"},
                 request=change,
+                part=3,
             )
         )
         self.assertEqual((view["next"], view["request_parts"]), ("new", 3))
@@ -253,6 +284,20 @@ class AcceptanceTest(unittest.TestCase):
         self.reject(old_finish("run"))
         self.assertTrue(self.send(finish("run", text="启动"))["complete"])
         self.assertNotIn("legacy_review", p.ledger(self.root, "work"))
+
+    def test_approval_orders_work_without_dividing_the_release(self):
+        self.send(
+            plan({"ok": "取得批准", "shop": "商店", "site": "官网", "guide": "独立手册"},
+                 shop={"output": "result", "after": ["ok"]},
+                 site={"output": "result", "after": ["ok"]},
+                 guide={"output": "result", "line": "guide", "after": ["ok"]}),
+            trial("ok"), event("ok"), trial("shop", mode="read"), event("shop"),
+        )
+        self.reject(trial("site", mode="read", build="v3"))
+        self.send(trial("site", mode="read"), event("site"),
+                  trial("guide", mode="read", build="v3"), event("guide"))
+        self.assertTrue(self.send(finish("ok", "shop", "site", "guide",
+                                         guide=("pass", "v3")))["complete"])
 
     def test_same_version_for_dependencies_different_order_only_allowed(self):
         self.send(
@@ -418,7 +463,7 @@ class AcceptanceTest(unittest.TestCase):
             str(sample), json.dumps(p.ledger(self.root, "work", history=True), ensure_ascii=False)
         )
 
-    def test_urgent_prerequisite_stays_ahead_but_a_block_leaves_room_for_work(self):
+    def test_risk_guides_recommendation_but_does_not_reserve_the_queue(self):
         s = plan(
             {"badge": "显示标签", "read": "分析损坏页", "restore": "找回丢失内容"},
             restore={"kind": "risk", "needs": ["read"]},
@@ -426,8 +471,9 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(self.send(s)["next"], "read")
         r = self.send(trial("read", "直接重启"), event("read", "stalled", "没读到损坏页"))
         self.assertEqual((r["action"], r["next"]), ("change", "read"))
-        self.reject(trial("badge"))
-        self.reject(trial("badge", instead="更快"))
+        self.assertCountEqual(r["available"], ["read", "badge"])
+        self.reject(trial("restore"))
+        self.send(dict(op="try", id="badge", method="查看标签"), event("badge", "progress", "已显示"))
         self.assertEqual(
             self.send(event("read", "block", "原设备未接入", resume="接入"))["next"], "badge"
         )
@@ -444,14 +490,35 @@ class AcceptanceTest(unittest.TestCase):
         )
         self.reject(trial("small", instead="更省时间"))
 
-    def test_punctuation_and_no_change_are_not_a_new_method(self):
+    def test_interrupted_local_index_is_never_a_remote_submission(self):
+        self.send(plan({"index": "建立本地索引", "site": "发布站点"},
+                       site={"output": "result", "needs": ["index"]}))
+        for _ in range(2):
+            self.send(trial("index"), event("index", "block", "掉电", resume="通电"),
+                      event("index", "reopen", "已通电"))
+            self.reject(trial("index"))
+            view = self.send(event("index", "progress", "进程未启动", effect="absent"))
+            self.assertNotIn("exhausted_methods", view)
+        self.send(trial("index"), event("index", "block", "再次掉电", resume="通电"),
+                  event("index", "reopen", "已接入"))
+        view = self.send(event("index", "progress", "日志显示生成成功", effect="done"))
+        self.assertTrue(view["local_retry"])
+        self.assertNotIn("verify_only", view)
+        self.send(trial("index", "查询索引", verify=True), event("index", proof="检索成功"),
+                  event("index", "reopen", "本地缓存已清空"))
+        self.reject(trial("index", mode="submit"))
+        self.send(trial("index"), event("index", proof="重建后再次检索成功"))
+        self.send(trial("site"), event("site", proof="已上线"), event("site", "reopen"))
+        self.reject(trial("site", "改换渠道重发"))
+
+    def test_ordinary_retry_can_keep_name_after_environment_fix(self):
         self.send(
             plan({"save": "草稿恢复"}),
             trial("save", "重启应用检查草稿"),
             event("save", "stalled", "没有新线索"),
         )
-        for method in ("重启应用，检查草稿", " 重启应用 检查草稿。", "检查草稿（重启应用）"):
-            self.reject(trial("save", method))
+        for method in ("重启应用检查草稿", "重启应用，检查草稿", "检查草稿（重启应用）"):
+            self.send(trial("save", method), event("save", "stalled", "环境未恢复"))
         self.reject(dict(trial("save", "断网再查"), yes="核对草稿", no="核对，草稿。"))
         self.send(trial("save", "先断网再重启"), event("save", "stalled", "缺少网络"))
         self.send(trial("save", "重启应用检查草稿", build="r3"))
@@ -638,6 +705,71 @@ class AcceptanceTest(unittest.TestCase):
         self.git("clone", "--no-local", str(self.root), str(clone))
         self.assertEqual(p.ledger(clone), [])
         self.assertFalse(any(clone.glob("*.sqlite3")))
+
+    def test_replacement_uses_a_shared_location_but_never_the_withdrawn_identity(self):
+        raw = "发布报告。发送链接。"
+        change = "撤回前两项改交本地压缩包。"
+        self.send(dict(plan({"post": "发布报告", "send": "发送链接"}), request=raw))
+        self.send(event("post", "withdraw", change, part=3, also={"send": 3}))
+        add = dict(
+            op="add",
+            id="local",
+            origin="request",
+            part=3,
+            request=change,
+            source="同条消息的替换要求",
+            item=dict(accept="本地压缩包", output="file", expected_files=1),
+            affects=[],
+            reason="单独交付到本机",
+        )
+        self.reject(dict(add, item=dict(accept="发送链接")))
+        self.assertEqual(self.send(add)["next"], "local")
+        path = self.root / "export.zip"
+        with ZipFile(path, "w") as out:
+            out.writestr("page.txt", "offline")
+        self.send(trial("local", mode="read"))
+        self.send(event("local"), paths=[path])
+        audit = [
+            dict(part=n, id=k, status="withdraw", seen=f"取消记录 {n} {k}", shared="同批撤回")
+            for n, k in ((1, "post"), (2, "send"), (3, "post"), (3, "send"))
+        ]
+        end = dict(op="finish", request=raw + change, audit=audit)
+        self.reject(end, paths=[path])
+        audit.append(
+            dict(part=3, id="local", status="pass", build="r2", seen="本地打开后读到了页面")
+        )
+        self.assertTrue(self.send(end, paths=[path])["complete"])
+
+    def test_mixed_decisions_are_validated_as_a_set_before_the_first_write(self):
+        raw = "开放报名。寄出门票。更新指引。制作预览。"
+        self.send(
+            dict(
+                plan(
+                    {"go": "报名", "send": "门票", "guide": "指引", "preview": "预览"},
+                    go={"output": "result"},
+                    send={"output": "result"},
+                ),
+                request=raw,
+            )
+        )
+        update = "取消报名。门票和指引照常。预览也取消。"
+        choices = {"send": 6, "guide": 6}
+        event1 = event("go", "withdraw", update, part=5, restates=choices, also={"preview": 7})
+        self.reject(dict(event1, restates=dict(choices, preview=6)))
+        self.reject(dict(event1, restates=dict(choices, ghost=6)))
+        self.assertEqual(p.ledger(self.root, "work")["rev"], 1)
+        saved = self.send(event1)
+        self.assertEqual(saved["rev"], 2)
+        self.assertEqual(set(saved["withdrawn"]), {"go", "preview"})
+        self.assertEqual(
+            saved["bindings"], dict(go=[1, 5], send=[2, 6], guide=[3, 6], preview=[4, 7])
+        )
+        self.assertEqual(p.ledger(self.root, "work")["next"], "send")
+        self.reject(trial("go", mode="submit"))
+        self.reject(event("preview", "reopen", request="全部恢复。", part=8, also={"guide": 8}))
+        self.assertEqual(p.ledger(self.root, "work")["rev"], 2)
+        saved = self.send(event("preview", "reopen", request="全部恢复。", part=8, also={"go": 8}))
+        self.assertFalse(saved.get("withdrawn"))
 
     def test_repeated_condition_refers_to_the_previous_owner_and_new_position(self):
         raw = "上传压缩包。更新本机。"
@@ -1138,7 +1270,6 @@ class AcceptanceTest(unittest.TestCase):
             trial("save", "先保存再断线"),
             event("save", "stalled", "正常保存不能区分"),
         )
-        self.reject(trial("save", "先保存，再断线", change="只改变标点毫无意义"))
         r = self.send(trial("save", "先断线再保存", change="离线操作触发本地写入路径"))
         self.assertEqual(r["action"], "inspect")
 

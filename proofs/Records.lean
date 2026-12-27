@@ -38,9 +38,9 @@ def view (a b : Step) (link : Link) (urgent paused pending reviewed : Bool)
     blockedB == (b == .blocked || (outstanding b && link == .needs && a == .withdrawn))
 
 -- Attempt the second task. With a dependency the first has already passed.
--- Otherwise both are ready, so a non-urgent switch needs a reason.
-def trial (needs urgent explained sameBuild full sameSample allowed : Bool) : Bool :=
-  allowed == ((if needs then sameBuild else (!urgent && explained)) && (!full || sameSample))
+-- Advisory urgency and the phrasing of a reason cannot remove an available choice.
+def trial (needs _urgent _explained sameBuild full sameSample allowed : Bool) : Bool :=
+  allowed == ((!needs || sameBuild) && (!full || sameSample))
 
 inductive Local where
   | omitted | offline | installed
@@ -147,6 +147,132 @@ def repeatedTerms (_cancel _first _repeat stale borrowed ambiguous bound missed 
 
 def changeWindow (_inflight _full _pause during later old14 old15 separate finished : Bool) : Bool :=
   !during && !later && !old14 && !old15 && separate && finished
+
+def manifests (_remote _change _outage _extra _newBuild lost duplicate moved finished : Bool) : Bool :=
+  !lost && !duplicate && moved && finished
+
+def occurrences (_full _reverse _late _enumeration stale detached borrowed mapped closed : Bool) : Bool :=
+  !stale && !detached && !borrowed && mapped && closed
+
+def intake (named _sameName _remote _introduced hinted short substitute closed : Bool) : Bool :=
+  hinted && !short && (substitute != named) && closed
+
+def correspondence (moved swapped newVersion sameName _named accepted closed : Bool) : Bool :=
+  (accepted == (newVersion || !swapped || (moved && sameName))) && closed
+
+def messages (_repeated _later _read _reverse guided stale changed closed : Bool) : Bool :=
+  guided && !stale && changed && closed
+
+def witnesses (_named _upgrade _remote extra swapped ready closed : Bool) : Bool :=
+  !swapped && (ready != extra) && closed
+
+def propagation (_identical _indirect _remote _mixed short wrong matched closed : Bool) : Bool :=
+  !short && !wrong && matched && closed
+
+def pairedDeliveries (_early _reverse _extra same _moved closed explained : Bool) : Bool :=
+  (closed != same) && explained
+
+def chronology (_remote stopped _other later stale noted sent closed : Bool) : Bool :=
+  !stale && noted && (sent == (stopped == later)) && closed
+
+def upgradeDecisions (_pause _boundary _later repeated remaining stale fresh : Bool) : Bool :=
+  !repeated && remaining && !stale && fresh
+
+def firstFiles (promised duplicate _first _switch two ready closed : Bool) : Bool :=
+  (two == (promised || duplicate)) && (ready != two) && closed
+
+def boundaries (punctuation _pair _append _gap hints changed closed : Bool) : Bool :=
+  (hints == punctuation) && !changed && closed
+
+def sources (_full _stop _newline _context ok changed closed : Bool) : Bool :=
+  ok && !changed && closed
+
+def distribution (renamed changed shared extra accepted after : Bool) : Bool :=
+  (accepted == !(shared || (renamed && changed && extra))) && after
+
+def gaps (_early _delta _prefix _suffix changed kept closed : Bool) : Bool :=
+  !changed && kept && closed
+
+def routes (_withdraw _indirect _ordered _appointed inherited picked jumped resumed : Bool) : Bool :=
+  inherited && picked && jumped && resumed
+
+def newOrders (_later _group _closed _output early stale kept passed : Bool) : Bool :=
+  !early && !stale && kept && passed
+
+def filings (_split _reverse _other _paused duplicate accepted preserved closed : Bool) : Bool :=
+  !duplicate && accepted && preserved && closed
+
+def derivative (_bug _group _closed _output revoked wrong accepted verified : Bool) : Bool :=
+  !wrong && (accepted != revoked) && verified
+
+def targets (_complete separate _initial _implicit started closed : Bool) : Bool :=
+  (started == separate) && (closed == separate)
+
+def jointOrders (_first _block _add started _reverse accepted stopped : Bool) : Bool :=
+  (accepted != started) && (stopped != started)
+
+def variantSets (_redundant _split _reverse distinct bilingual accepted closed : Bool) : Bool :=
+  (accepted == (!distinct || bilingual)) && closed
+
+def renewed (_restore _split _pause _remote old changed closed : Bool) : Bool :=
+  !old && changed && closed
+
+def scopeBindings (_gap _group _rename _full admitted closed : Bool) : Bool :=
+  !admitted && closed
+
+def regenerations (sent _paused _moved _prior recreated resent localCopy closed : Bool) : Bool :=
+  (recreated != sent) && !resent && (localCopy != sent) && closed
+
+def delayedChanges (_interleave _done _gap _paused accepted closed : Bool) : Bool :=
+  accepted && closed
+
+def coherent (_full joined _swapped _alias admitted closed : Bool) : Bool :=
+  (admitted != joined) && closed
+
+def reaffirmed (_remote _extended _revived _closed fragment created complete : Bool) : Bool :=
+  !fragment && created && complete
+
+def predecessors (_paired pending _renamed _paused initial closed : Bool) : Bool :=
+  (initial != pending) && closed
+
+def additionalCopies (_named _renamed _extra _reverse duplicate reused closed : Bool) : Bool :=
+  !duplicate && !reused && closed
+
+def mixedOrders (_file _group _first _reverse partialOnly accepted closed : Bool) : Bool :=
+  !partialOnly && accepted && closed
+
+def sameRecipients (_reverse _external _finished _paused invalid accepted closed : Bool) : Bool :=
+  !invalid && accepted && closed
+
+def manyPlaces (_double _reverse _moved _extra complete accepted restored : Bool) : Bool :=
+  (complete == accepted) && restored
+
+def repairNames (sent _nested _similar _paused newBuild offered allowed closed : Bool) : Bool :=
+  (offered == (!sent || newBuild)) && (allowed == offered) && closed
+
+def otherFiles (_named _partial _shared _reverse reused dropped done : Bool) : Bool :=
+  !reused && !dropped && done
+
+def initialPlaces (_named blocked _extra _reverse accepted explained : Bool) : Bool :=
+  (accepted != blocked) && explained
+
+-- Both recipients need their own copy even when one consumes the other as input.
+-- A separate approval can excuse sharing with c, never a missing destination for b.
+def sourceDeliveries (derived reuse separate _reverse promised accepted explained restored : Bool) : Bool :=
+  (accepted == (separate && (derived || !reuse || !promised))) &&
+    (explained == separate) && restored
+
+def distinctVerbs (_full _second _west _reverse inferred closed : Bool) : Bool :=
+  !inferred && closed
+
+def addedTerms (_extended _closed _blocked _paused early verified : Bool) : Bool :=
+  !early && verified
+
+def historicalFiles (wrong _renamed _paused same accepted ready closed : Bool) : Bool :=
+  (accepted == (!wrong || same)) && ready && closed
+
+def sharedDirectives (_restore _reverse _separate _extra atomic bound denied missed closed : Bool) : Bool :=
+  atomic && bound && denied && !missed && closed
 
 end Records
 end Doctor

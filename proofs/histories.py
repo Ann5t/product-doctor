@@ -107,11 +107,11 @@ def scopes():
         if state == "passed":
             steps.extend([attempt("font"), result("font")])
         correction = "Cancel PDF" if relation == "idea" else "Cancel PDF. Add editor."
-        cancel = result("pdf", "withdraw", request=correction)
+        cancel = result("pdf", "withdraw", request=correction, part=2)
         item = {"accept": "editor", "after" if relation == "after" else "needs": ["font"]}
         add = dict(op="add", id="editor", item=item, source="edit", origin="idea")
         if relation != "idea":
-            add.update(origin="request", request=correction, affects=[], reason="independent")
+            add.update(origin="request", request=correction, part=3, affects=[], reason="independent")
         steps.extend([cancel, add] if reverse else [add, cancel])
         steps.extend(
             [attempt("font"), result("font"), result("pdf", "reopen", request="restore PDF")]

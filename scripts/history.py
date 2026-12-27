@@ -1,48 +1,189 @@
 """Replay immutable older events before applying the current acceptance rules."""
 
 if __package__:
-    from . import acceptance as a, artifacts, operations, requirements
+    from . import acceptance as a
+    from . import artifacts, facts, operations, requirements
 else:
     import acceptance as a
     import artifacts
+    import facts
     import operations
     import requirements
 
-SCHEMA = 16
+SCHEMA = 17
+
+
+def advance(state, event):
+    """A new audit supersedes an inherited verdict, even if the text is identical."""
+    a.apply_checked(state, event)
+    if event.get("op") == "finish" or not state.get("review"):
+        state.pop("_historical_review", None)
 
 
 def replay(state, event):
     """Apply a row using its recorded format. The schema is not a CLI option."""
+    event = event.copy()
     schema = event.pop("schema", None)
-    a.require(schema in (None, 14, 15, SCHEMA), "记录版本较新，请更新 Product Doctor 后再接续")
+    a.require(
+        schema is None or (type(schema) is int and schema in (14, 15, 16, SCHEMA)),
+        "记录版本不支持，请核对历史或更新 Product Doctor 后再接续",
+    )
+    if schema != SCHEMA:
+        event.pop("literal", None)
     if state is None:
-        state = a.start(event, legacy="brief" not in event, replay=schema is None)
+        state = a.start(
+            event, legacy="brief" not in event, replay=schema is None, tracked=schema == SCHEMA
+        )
     else:
         previous = state.get("_schema", 0)
         a.require(previous <= (schema or 0), "记录版本不连续，请核对历史")
-        if schema != SCHEMA:
-            remember_facts(state, event)
-        if schema in (None, 14):
-            replay_prior(state, event, schema)
+        if schema == SCHEMA:
+            if previous < SCHEMA:
+                activate(state, previous)
+            advance(state, event)
         else:
-            if previous < 15:
-                upgrade(state)
-            if previous < SCHEMA and schema == SCHEMA:
-                upgrade_current(state)
-            if schema == 15:
-                state["_v15"] = True
-            a.apply_checked(state, event)
-            state.pop("_v15", None)
+            replay_old(state, event, schema, previous)
     state["_schema"] = schema or 0
     return state
 
 
+def replay_old(state, event, schema, previous):
+    """Index the accepted evidence before upgrading, including evidence later invalidated."""
+    if schema in (None, 14, 15):
+        remember_facts(state, event)
+    if schema in (15, 16) and previous < 15:
+        upgrade(state)
+    if schema == 16 and previous < 16:
+        upgrade_current(state)
+    prior = None
+    if "bindings" in state and event["op"] in ("add", "withdraw", "reopen"):
+        prior = facts.Agreement.read(state)
+    order = None
+    if (event["op"] == "add" and event["origin"] in ("request", "gap")
+            and event.get("affects") == []):
+        order = facts.Facts(
+            prior or facts.Agreement.read(state),
+            messages=state.get("_messages", ()),
+            independent_orders=state.get("_independent_orders", ()),
+        )
+    action = a.resolving(state, event)
+    if schema in (None, 14):
+        replay_prior(state, event, schema)
+    else:
+        if schema == 15:
+            state["_v15"] = True
+        a.apply_checked(state, event)
+        state.pop("_v15", None)
+    if order is not None:
+        state["_independent_orders"] = order.record_order(
+            facts.Agreement.read(state), event, state["items"]
+        )
+    if prior is not None:
+        remember_scope(state, event, prior)
+    elif "_messages" in state:
+        state["_messages"] = requirements.settle_messages(state["_messages"], state, event)
+    if action is not None:
+        observation = facts.Observation.result(
+            action, event, state["items"], state.get("_observations", ())
+        )
+        if observation.effect or observation.passed:
+            state.setdefault("_observations", []).append(observation)
+
+
+def remember_scope(state, event, prior):
+    """Carry unfinished source occurrences even if another message arrived before upgrade."""
+    now = facts.Agreement.read(state)
+    if now.source == prior.source and now.owners == prior.owners:
+        return
+    state["_messages"] = requirements.record_messages(
+        state.get("_messages", ()), prior, now, state, event
+    )
+    positions = requirements.match(prior.source, now.source)
+    rulings = state.setdefault("_rulings", {})
+    for key, (n, withdraw) in rulings.items():
+        rulings[key] = (positions[n], withdraw)
+    key = event["id"]
+    if event["op"] in ("withdraw", "reopen"):
+        before = {positions[n] for n, owners in enumerate(prior.owners, 1) if key in owners}
+        added = set(state["bindings"][key]) - before
+        if added and max(added) > rulings.get(key, (0,))[0]:
+            rulings[key] = (max(added), event["op"] == "withdraw")
+
+
+def restore_scope(state):
+    """The last instruction in the original text controls, even on an old out-of-order write."""
+    changed = False
+    for key, (_, withdraw) in state.pop("_rulings", {}).items():
+        row = state["items"][key]
+        if withdraw == (row.get("state") == "withdraw" and "auto" not in row):
+            continue
+        if withdraw:
+            operations.park_block(row)
+        a.change_scope(state, key, "旧记录曾逆序登记，已按原文最后一条变更恢复范围", withdraw)
+        if not withdraw:
+            operations.restore_block(row)
+        if state.get("first") == key:
+            state.pop("first")
+        changed = True
+    if changed:
+        state.pop("review", None)
+        a.reconcile_defects(state)
+        a.recheck_inputs(state["items"])
+
+
 def current(state):
     previous = state.pop("_schema")
+    if previous < SCHEMA:
+        activate(state, previous)
+
+
+def activate(state, previous):
+    if state.get("anchors"):
+        state["_legacy_parts"] = True
     if previous < 15:
         upgrade(state)
-    if previous < SCHEMA:
+    if previous < 16:
         upgrade_current(state)
+    restore_scope(state)
+    outcomes = tuple(state.pop("_observations", ()))
+    book = facts.Facts(
+        facts.Agreement.read(state), outcomes, valid=facts.accepted_items(state),
+        independent_orders=state.pop("_independent_orders", ()),
+    )
+    accepted = {o.attempt.key: o for o in outcomes if o.passed}
+    items = state["items"]
+    for key in a.order(items):
+        row = items[key]
+        if row.get("state") != "pass":
+            continue
+        try:
+            book.check_copies(accepted, only=key)
+            book.require_files(key, row.get("build"), facts.files_of(row))
+            if row.get("files"):
+                artifacts.check_files(items, row, row["files"], row.get("derived"))
+        except a.Stop as exc:
+            a.invalidate(items, key, "旧验收需要补验。" + str(exc))
+            state.pop("review", None)
+    a.protect_attempt(state, replay=False)
+    a.recover_attempt(state)
+    if isinstance(state.get("review"), list):
+        try:
+            artifacts.check_merged_files(items, state["review"], outcomes)
+        except a.Stop:
+            # Keep every valid observation. Only the old closing verdict
+            # lacks an explanation for the missing independent destination.
+            state.pop("review")
+    if state.get("review"):
+        state["_historical_review"] = True
+    state["_facts"] = facts.Facts(
+        book.agreement,
+        outcomes,
+        facts.active_requests(state, a.identify),
+        facts.seal(state.get("review")),
+        facts.accepted_items(state),
+        state.pop("_messages", ()),
+        independent_orders=book.independent_orders,
+    )
 
 
 def remember_facts(state, event):
@@ -117,7 +258,7 @@ def resume_prior(state):
         try:
             artifacts.check_delivery_build(items, key, row.get("build"))
             if row.get("files"):
-                artifacts.check_files(items, row, row["files"])
+                artifacts.check_files(items, row, row["files"], legacy=True)
         except a.Stop as exc:
             a.invalidate(items, key, "旧记录需要重新核实。" + str(exc))
     a.protect_attempt(state, replay=False)

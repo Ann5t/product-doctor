@@ -35,8 +35,8 @@ def permitsLaw (a : Action) (op : Op) (answer : Bool) : Bool :=
 def compatibleLaw (passed versioned same required answer : Bool) : Bool :=
   answer == (passed && (!versioned || same) && (!required || versioned))
 
-def canSwitchLaw (ready urgent explained answer : Bool) : Bool :=
-  answer == (ready && !urgent && explained)
+def canSwitchLaw (ready reserved answer : Bool) : Bool :=
+  answer == (ready && !reserved)
 
 def deferLaw (stalled urgent answer : Bool) : Bool :=
   answer == (stalled && !urgent)

@@ -94,7 +94,10 @@ class ProgressTest(unittest.TestCase):
         self.assertFalse(self.home.exists())
         items = {"charts":item("导出按日图"),"theme":item("可选主题","idea"),
                  "watch":item("真机表盘显示"),"edit":item("重开能输入","core")}
-        self.assertEqual(self.start(items)["next"],"edit")
+        initial = self.start(items)
+        self.assertEqual(initial["next"], "edit")
+        self.assertCountEqual(initial["available"], ["edit", "charts", "watch"])
+        self.act(result("edit", "first", "用户要求先验证输入"))
         self.act(trial("charts"),False)
         registered = self.act(trial("edit"))
         self.assertIn("已登记", registered["reason"])
@@ -122,7 +125,8 @@ class ProgressTest(unittest.TestCase):
         self.act(trial("edit",no="交付该能力"),False)
         self.act(trial("edit",build="b"))
         self.assertEqual(self.act(result("edit","stalled","没有区分两种情况"))["action"],"change")
-        self.act(trial("edit"," 实际重开 ",build="b"),False)
+        self.act(trial("edit"," 实际重开 ",build="b"))
+        self.act(result("edit","stalled","已恢复环境，仍然丢失草稿"))
         self.act(trial("edit","切换账户后看原文件",build="b"))
         self.act(result("edit","sample","在单一目标手动重试，保留内容"))
         self.act(trial("edit","打发布包",build="c",full=True),False)
@@ -172,7 +176,9 @@ class ProgressTest(unittest.TestCase):
         self.act(result("lost",evidence="终止时原记录保留"))
         # A report alone is not a new build. The repaired build can genuinely
         # reproduce the same observation using the original procedure.
-        self.act(trial("save"),False)
+        self.act(trial("save"))
+        self.act(result("save"),False)
+        self.act(result("save","stalled","仍是旧记录，尚未换包"))
         self.act(trial("save",build="after-fix"))
         self.assertEqual(self.act(result("save"))["next"],"export")
         self.act(result("save"),False)
